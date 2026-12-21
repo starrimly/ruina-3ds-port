@@ -52,6 +52,6 @@ The data compiler checks all input hashes, recreates the generated headers and j
 
 ### 校验范围 · Verification scope
 
-v1.0 发布时，使用自备日版和 RTP 重新生成五张源码表、六个数据文件和全部中文记录，与安装版的输入逐字节比对通过。独立的 PC 构建通过上述七项检查。3DSX 交叉编译复用了本地转换好的字库、纹理与音频。若要单独验证双声道写入和读回，运行 `python -B tests/test_home_stereo.py`。该检查不依赖浮城模型。
+v1.0 发布时，使用自备日版和 RTP 重新生成五张源码表、六个数据文件和全部中文记录，与安装版的输入逐字节比对通过。独立的 PC 构建通过上述七项检查。音频转换完成后，可以运行 `ctest --test-dir build -j3 --output-on-failure` 执行完整的 23 项测试。压力报告保存在 `build/gate2_runtime.json`。3DSX 交叉编译复用了本地转换好的字库、纹理与音频。若要单独验证双声道写入和读回，运行 `python -B tests/test_home_stereo.py`。该检查不依赖浮城模型。
 
 For v1.0 the generated game tables and bilingual data were checked against the packaged inputs. The handheld build reused locally converted fonts, textures and audio. The optional HOME writer expects the original project banner locally, which is excluded from this repository and is unnecessary for 3DSX builds.

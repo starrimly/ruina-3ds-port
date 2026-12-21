@@ -31,7 +31,7 @@
 | 贤者 | 136 | 637 | 22 |
 | 神殿 | 127 | 687 | 21 |
 
-22 项自动化测试和独立压力测试通过。两种模拟器配置各完成 45 秒启动检查。HOME 音频已从安装包读回，左右声道与源文件一致。中文全篇人工校对和实体机验收尚未完成。请特别留意旧机性能、合盖恢复、立体重影及 HOME 实际播放。
+公开源码重新构建后，23 项测试全部通过，含 9 项剧情回放和独立压力测试。两种模拟器配置各完成 45 秒启动检查。HOME 音频已从安装包读回，左右声道与源文件一致。中文全篇人工校对和实体机验收尚未完成。请特别留意旧机性能、合盖恢复、立体重影及 HOME 实际播放。
 
 ## English
 
@@ -39,7 +39,7 @@ This is the first v1.0 release of the native 3DS and 2DS port of *Ruina*. In-gam
 
 Back up `/ruina3ds/` before upgrading. Install the CIA using your usual homebrew setup. Use an empty save slot first. Press L for language, Y for the map or history and SELECT at the title to return to standard 2D.
 
-All four origins completed fixed-seed routes without dedicated grinding. Physical console performance, sleep and resume, stereo comfort, HOME audio and full human review of the translation remain open.
+All 23 tests passed on a fresh source build, including four fixed-seed routes without dedicated grinding. Physical console performance, sleep and resume, stereo comfort, HOME audio and full human review of the translation remain open.
 
 **SHA-256** · `ruina-3ds-v1.0.cia`
 
