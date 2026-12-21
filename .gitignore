@@ -12,3 +12,8 @@ __pycache__/
 *.bin
 *.t3x
 *.ima
+/source_engine/core/battle_items.hpp
+/source_engine/core/field_items.hpp
+/source_engine/core/field_skills.hpp
+/source_engine/core/event_media.hpp
+/source_engine/presentation/action_media.inc

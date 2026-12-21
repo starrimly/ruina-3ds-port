@@ -1,0 +1,71 @@
+#---------------------------------------------------------------------------------
+# RUINA-3DS ARM11 Build (C++17 + libctru + Citro2D + Citro3D)
+#---------------------------------------------------------------------------------
+.SUFFIXES:
+
+ifeq ($(strip $(DEVKITARM)),)
+$(error "Please set DEVKITARM in your environment.")
+endif
+
+include $(DEVKITARM)/3ds_rules
+
+TARGET      := dist/ruina-3ds
+BUILD       := work/build_3ds
+ROMFS       ?= baked_romfs
+
+APP_TITLE       := Ruina 3DS
+APP_DESCRIPTION := 废都物语 3DS 原生移植
+APP_AUTHOR      := RUINA-3DS
+APP_ICON        := assets_native/icon.png
+
+ARCH        := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp -mtp=soft
+# NOTE: Do NOT pass -fno-exceptions because source_engine/core uses std::runtime_error.
+CFLAGS      := -g -Wall -Wextra -Werror -Os -mword-relocations -ffunction-sections $(ARCH) -D__3DS__
+CXXFLAGS    := $(CFLAGS) -fno-rtti -fdata-sections -std=gnu++17
+LDFLAGS     := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(BUILD)/ruina-3ds.map -Wl,--gc-sections
+
+LIBS        := -lcitro2d -lcitro3d -lctru -lm
+PORTLIBS    ?= $(DEVKITPRO)/portlibs/3ds
+LIBDIRS     := $(CTRULIB) $(PORTLIBS)
+
+INCLUDES    := source_engine/core source_engine/presentation source_engine/platform/3ds
+INCLUDE_FLAGS := $(foreach d,$(INCLUDES),-I$(CURDIR)/$(d)) $(foreach d,$(LIBDIRS),-I$(d)/include)
+LIBPATHS    := $(foreach d,$(LIBDIRS),-L$(d)/lib)
+
+CORE_CPPS   := $(wildcard source_engine/core/*.cpp)
+PRES_CPPS   := $(wildcard source_engine/presentation/*.cpp)
+PLAT_CPPS   := $(wildcard source_engine/platform/3ds/*.cpp)
+ALL_CPPS    := $(CORE_CPPS) $(PRES_CPPS) $(PLAT_CPPS)
+
+OBJS        := $(patsubst %.cpp,$(BUILD)/%.o,$(ALL_CPPS))
+DEPS        := $(OBJS:.o=.d)
+
+export LD   := $(CXX)
+
+.PHONY: all clean
+
+all: $(TARGET).elf $(TARGET).3dsx dist/icon.smdh
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(TARGET).elf: $(OBJS)
+	@mkdir -p $(dir $@) $(BUILD)
+	$(CXX) $(LDFLAGS) $(LIBPATHS) $^ $(LIBS) -o $@
+
+dist/icon.smdh: $(APP_ICON)
+	@mkdir -p $(dir $@)
+	smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $(APP_ICON) $@
+
+$(TARGET).3dsx: $(TARGET).elf dist/icon.smdh
+	@if [ -d "$(ROMFS)" ]; then \
+		3dsxtool $< $@ --smdh=dist/icon.smdh --romfs=$(ROMFS); \
+	else \
+		3dsxtool $< $@ --smdh=dist/icon.smdh; \
+	fi
+
+clean:
+	rm -rf $(BUILD) $(TARGET).elf $(TARGET).3dsx dist/icon.smdh
+
+-include $(DEPS)
