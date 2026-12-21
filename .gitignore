@@ -1,0 +1,14 @@
+/work/
+/build*/
+/dist/
+/baked_romfs/
+/assets_native/
+__pycache__/
+*.pyc
+*.cia
+*.3dsx
+*.elf
+*.exe
+*.bin
+*.t3x
+*.ima
