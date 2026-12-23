@@ -1,5 +1,6 @@
 # JP 1.21 / seed 42 / origin-specific opening through the prologue and into map 25
-Zそら 2 0 0 0 0 T e1 e7 e1 e4 e11 e22 @9,4 @11,10 1 e13 0 @11,1 0 e9 0 i10 e16 e13 0 e14 0 e2 e17 s26,6,6 e10 e11 e1 q516,2 i58,2,2 i58,2,5 @11,1 0 ~10,10 i11 T e5 0 0 e21 =3 V41,15 TOWN_RELOAD V41,15
-e4 e23 0 e22 e1 e4 e22 e3 e4 e6 e8 e5 e1 K5 K5 =3 V41,20 e4 e22 e1 e3 1 e13 0 e2 0 e5 0 =24 r l i10 e6 e7 T e9
-e10 e13 0 0 e14 1 e15 0 0 e23 0 i10 e24 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 e33 e25 e25 e31 e8 e3 e21 e4 e23 0 e22 e2 0 e5 0
-e6 e7 e34 e33 =25 V41,22
+Zそら 2 0 0 0 0 T e1 e7 e1 e4 e11 e22 @9,4 @11,10 1 e13 0 @11,1 0 e9 0 i10 e16 e13 0 e14 0 e2 e17 s26,6,6 e10
+e11 e1 q516,2 i58,2,2 i58,2,5 @11,1 0 ~10,10 i11 T e5 0 0 e21 =3 V41,15 TOWN_RELOAD V41,15 e4 e23 0 e22 e1 e4
+e22 e3 e4 e6 e8 e5 e1 K5 K5 =3 V41,20 e4 e22 e1 e3 1 e13 0 e2 0 e5 0 =24 r l i10 e6 e7 T e9 e10 e13 0 0 e14 1
+e15 0 0 e23 0 i10 e24 0 2 0 2 0 3 0 3 0 0 e33 e25 e25 e31 e8 e3 e21 e4 e23 0 e22 e2 0 e5 0 e6 e7 e34 e33 =25
+V41,22

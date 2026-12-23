@@ -4,6 +4,7 @@ runtime compressed T3X + RUINTEX index (work/bake/tex) with 2 image conflicts re
 from hashlib import sha256
 import json
 from pathlib import Path
+import os
 import shutil
 import struct
 import subprocess
@@ -14,7 +15,8 @@ ROOT = Path("work/bake/inspect/tex")
 RUNTIME_DIR = Path("work/bake/tex")
 STAGE_PNG_DIR = Path("work/bake/tex_stage")
 RESOLUTION_FILE = Path("tools/texture_resolution.json")
-DOCKER = "C:/Program Files/Docker/Docker/resources/bin/docker.exe"
+DOCKER = os.getenv("RUINA_DOCKER") or shutil.which("docker") or str(
+    Path(os.getenv("ProgramFiles", ".")) / "Docker/Docker/resources/bin/docker.exe")
 
 
 def _find_opaque_only_pictures() -> set[str]:
@@ -180,6 +182,29 @@ def build(build_inspect: bool = True):
             "pixels": meta["pixels"],
         }
 
+    # RM2k database hues are degrees. Keep alpha unchanged and share repeated variants.
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+    for enemy in ET.parse("work/xml/ja/RPG_RT.edb").iter("Enemy"):
+        hue = int(enemy.findtext("battler_hue") or 0) % 360
+        if not hue:
+            continue
+        base = "monster/" + enemy.findtext("battler_name").casefold()
+        key = f"{base}#{hue}"
+        if key in runtime_entries:
+            continue
+        entry = runtime_entries[base]
+        source = Image.open(ROOT / (entry["inspect_key"] + ".png")).convert("RGBA")
+        h, s, v = source.convert("RGB").convert("HSV").split()
+        delta = round(hue * 256 / 360)
+        h = h.point([(n + delta) % 256 for n in range(256)])
+        image = Image.merge("HSV", (h, s, v)).convert("RGB")
+        image.putalpha(source.getchannel("A"))
+        stem = sha256(key.encode("utf8")).hexdigest()[:16]
+        image.save(STAGE_PNG_DIR / f"{stem}.png")
+        runtime_entries[key] = dict(entry, logic_key=key, stem=stem, hue=hue,
+                                    t3x_file=stem + ".t3x", pixels=sha256(image.tobytes()).hexdigest())
+
     # Stage PNGs & run tex3ds -f rgba8 -z auto for any missing/changed runtime t3x
     old_rt_manifest_p = RUNTIME_DIR / "manifest.json"
     old_rt_manifest = (
@@ -192,8 +217,51 @@ def build(build_inspect: bool = True):
         src_png = ROOT / f"{e['inspect_key']}.png"
         prev_px = old_rt_manifest.get(lk, {}).get("pixels")
         if not dst_png.exists() or prev_px != e["pixels"]:
-            shutil.copy2(src_png, dst_png)
+            if not e.get("hue"):
+                shutil.copy2(src_png, dst_png)
             (RUNTIME_DIR / e["t3x_file"]).unlink(missing_ok=True)
+
+    # Keep original precision unless the preview round-trips every pixel.
+    from PIL import ImageChops, ImageStat
+    import math
+    ab = RUNTIME_DIR.parent / "inspect" / "formats"
+    ab.mkdir(parents=True, exist_ok=True)
+    pending = []
+    for e in runtime_entries.values():
+        e["format"] = "rgba8"
+        if e["alpha_candidate"]:
+            continue
+        stem = e["stem"]
+        key = e["pixels"]
+        if not all((ab / (key + "." + fmt + ext)).is_file()
+                   for fmt in ("etc1", "rgb565") for ext in (".png", ".t3x")):
+            pending.append(f"{stem} {key}")
+    if pending:
+        (ab / "jobs").write_text("\n".join(pending)+"\n", newline="\n")
+        subprocess.run([DOCKER,"run","--pull","never","--rm","--network","none",
+                        "-v",str(STAGE_PNG_DIR.resolve())+":/src:ro","-v",str(ab.resolve())+":/out",
+                        "devkitpro/devkitarm:latest","bash","-ec",
+                        """cd /out
+while read -r stem key; do
+  for fmt in rgb565 etc1; do
+    tex3ds -f "$fmt" -z auto -p "$key.$fmt.png" -o "$key.$fmt.t3x" "/src/$stem.png"
+  done
+done < jobs"""], check=True)
+    for lk, e in runtime_entries.items():
+        if e["alpha_candidate"]:
+            continue
+        src = Image.open(STAGE_PNG_DIR / (e["stem"]+".png")).convert("RGB")
+        for fmt, field in (("rgb565","psnr565"), ("etc1","psnrEtc")):
+            base = e["pixels"] + "." + fmt
+            dst = Image.open(ab / (base+".png")).convert("RGB").crop((0,0,*src.size))
+            mse = sum(ImageStat.Stat(ImageChops.difference(src,dst)).sum2)/(3*src.width*src.height)
+            e[field] = round(10*math.log10(255**2/mse),3) if mse else "lossless"
+        target = RUNTIME_DIR / e["t3x_file"]
+        if e["psnr565"] == "lossless":
+            e["format"] = "rgb565"
+            shutil.copyfile(ab / (e["pixels"]+".rgb565.t3x"),target)
+        elif old_rt_manifest.get(lk,{}).get("format","rgba8") != "rgba8":
+            target.unlink(missing_ok=True)
 
     need_compile = any(not (RUNTIME_DIR / e["t3x_file"]).exists() for e in runtime_entries.values())
     if need_compile:

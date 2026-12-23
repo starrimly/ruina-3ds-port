@@ -47,12 +47,22 @@ class AudioMixer {
   uint32_t submittedBlocks_ = 0;
   uint32_t underruns_ = 0;
   uint32_t seErrors_ = 0;
+  friend struct MixerProbe;
+  uint32_t loopStart_ = 0, requestedStart_ = 0;
+  bool oneShot_ = false, exactLoop_ = false, battleLayer_ = false;
+  std::unordered_map<std::string,uint32_t> remembered_;
+  std::string mapTrack_, pendingTrack_;
+  uint32_t mapFrame_ = 0;
+  int deferredFade_ = -1;
+  uint32_t logicalFrame(uint64_t position) const;
+  uint32_t audibleFrame();
   uint64_t bgmSamplePos_ = 0;
   float bgmVolume_ = 0.8f;
   float bgmPan_ = 0.0f;
   float bgmRate_ = 1.0f;
   std::string activeBgmName_;
-  BgmEnvelope fade_;
+  BgmEnvelope fade_, resumeGain_;
+  uint64_t bgmSafeAfter_ = 0;
   bool fadedOut_ = false;
   bool replacing_ = false;
   bool bgmFailed_ = false;
@@ -64,6 +74,12 @@ class AudioMixer {
   std::string identity_;
 
   // Streaming RUINAUD BGM state
+  void seekMusic(uint32_t frame);
+#ifdef RUINA_OPUS
+  void *decoder_ = nullptr;
+  uint32_t delay_ = 0;
+  bool decodePacket();
+#endif
   FILE *bgmFile_ = nullptr;
   std::vector<char> readAhead_;
   uint32_t bgmPoolOff_ = 0;
@@ -78,10 +94,10 @@ class AudioMixer {
   std::vector<int16_t> bgmStash_; // leftover stereo frames from decoded 1024-frame blocks
   size_t bgmStashPos_ = 0;        // in frames
 
-  // Leave three queued blocks even while a refill waits on RomFS. At
-  // double tempo the device can still play for 128 ms with no further I/O.
-  static constexpr int kBuffers = 4;
-  static constexpr size_t kStreamFrames = 2048;
+  // Two Opus packets per NDSP refill. Eight other queued buffers leave
+  // up to 160 ms for RomFS latency even at double tempo.
+  static constexpr int kBuffers = 9;
+  static constexpr size_t kStreamFrames = 960;
   static constexpr size_t kStreamBytes = kStreamFrames * 2 * sizeof(int16_t);
   int16_t *pcmBuf_[kBuffers]{};
   ndspWaveBuf waveBuf_[kBuffers]{};
@@ -96,7 +112,7 @@ class AudioMixer {
     ndspWaveBuf wave{};
     std::string key;
     uint32_t rate = 0;
-    uint64_t until = 0;
+    uint64_t until = 0, safeAfter = 0;
     float peak = 0, gain = 0, pan = 0;
   };
   std::array<SeSlot, kSeChannels> seSlots_{};
@@ -109,10 +125,10 @@ class AudioMixer {
   // CSND fallback BGM loop buffer (channel 8, mono/stereo PCM16)
   int16_t *csndBgmBuf_ = nullptr;
   size_t csndBgmBytes_ = 0;
-  static constexpr size_t kChunk = 4096, kChunks = 16;
+  static constexpr size_t kChunk = 1024, kChunks = 64;
   std::vector<int16_t> csndStereo_;
   StreamClock cursor_{};
-  uint64_t replaced_ = 0;
+  uint64_t writtenChunks_ = 0;
   bool refillChunk(size_t index);
   bool primeCsnd(uint64_t startFrame);
   uint64_t ringStartFrame_ = 0;

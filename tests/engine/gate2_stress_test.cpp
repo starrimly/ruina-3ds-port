@@ -41,6 +41,10 @@ struct MemAnns : AnnotationFiles {
 };
 
 void settle(VM &vm, int maxTicks = 600) {
+  // Gate 2 limits stalls, not total cutscene duration. Credit progress only
+  // when a finite 11340 route actually consumes a step. A refilled queue
+  // cannot repeatedly earn credit by cycling over the same lengths.
+  size_t shortest = size_t(-1);
   for (int i = 0; i < maxTicks && (vm.wait == Wait::Run || vm.wait == Wait::Time ||
                                     (vm.wait == Wait::End && !vm.w.route.empty()));
        ++i) {
@@ -52,7 +56,13 @@ void settle(VM &vm, int maxTicks = 600) {
       in.token = vm.token;
       in.key = 5;
     }
+    const auto queued = vm.w.route.size();
+    const bool barrier = vm.wait == Wait::Run && vm.lastOp == 11340;
     vm.tick(in);
+    if (barrier && vm.w.route.size() < queued && vm.w.route.size() < shortest) {
+      shortest = vm.w.route.size();
+      i = -1;
+    }
     if (in.key == 5 && vm.wait == Wait::Key)
       check(vm.w.var(100) == 999999, "held A did not trigger the credits skip event");
   }
@@ -63,6 +73,26 @@ void settle(VM &vm, int maxTicks = 600) {
                              " op=" + std::to_string(vm.lastOp) +
                              " wait=" + std::to_string(int(vm.wait)));
   }
+}
+
+void checkMovementWatchdog(VM vm) {
+  vm.enterMapClean(39,10,7);
+  vm.stack = {{2751,25}};
+  vm.wait = Wait::Run;
+  const auto start = vm.ticks;
+  settle(vm);
+  std::cout << "Map39 page2751 elapsed=" << vm.ticks-start << " pc=" << vm.lastPC << "\n";
+  check(vm.ticks-start > 600 && vm.wait == Wait::Text && vm.w.route.empty() &&
+            vm.w.speed == 4, "slow route should reach dialogue");
+  vm.stack = {{2751,25}};
+  vm.wait = Wait::Run;
+  bool rejected = false;
+  try {
+    settle(vm, 10);
+  } catch (const std::runtime_error &e) {
+    rejected = std::string(e.what()).find("non-legal wait > 10 ticks") == 0;
+  }
+  check(rejected, "an unchanging timed wait must still trip the watchdog");
 }
 
 void send(VM &vm, Input in) {
@@ -192,6 +222,7 @@ int main(int argc, char **argv) try {
     reachOriginStart(vm, origin);
     check(vm.wait == Wait::End && vm.w.map == 23, "origin start cave map 23");
     check(!vm.w.party.empty(), "origin party non-empty");
+    if (origin == 0) checkMovementWatchdog(vm);
     originHeroes.push_back(vm.w.hero());
     accumulateHits(vm, totalHits);
   }

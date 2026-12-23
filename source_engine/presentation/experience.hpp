@@ -133,6 +133,8 @@ public:
   // Never restores destructive/payment confirmation flags.
   TabState restore(U generation, TabCategory cat,
                    const std::vector<int> &validFocusIds, int maxTabs) const;
+  friend class AnnotationStore;
+  void advanceGeneration(U previous, U next);
   void rollbackAbove(U generation);
   void clear() { states_.clear(); }
 };
@@ -142,7 +144,11 @@ struct WorldPoint {
   int16_t wy = 0;
 };
 
-enum class PenTool : uint8_t { Line = 0, Circle = 1, Eraser = 2 };
+enum class PenTool : uint8_t { Line = 0, Circle = 1, Eraser = 2, Doubt, Danger, Clue, Cleared, Key };
+inline const char *stampLabel(PenTool tool) {
+  constexpr const char *labels[] = {"?", "!", "★", "×", "钥"};
+  return tool >= PenTool::Doubt && tool <= PenTool::Key ? labels[int(tool) - 3] : "";
+}
 
 struct AnnotationStroke {
   U mapId = 0;
@@ -169,6 +175,8 @@ enum class SidecarStatus : uint8_t {
 struct AnnotationFiles {
   virtual std::string readSidecar(U slot, U generation) = 0;
   virtual bool writeSidecar(U slot, U generation, Bytes data) = 0;
+  virtual std::string readGallery() { return {}; }
+  virtual bool writeGallery(Bytes) { return false; }
   virtual ~AnnotationFiles() = default;
 };
 
@@ -219,10 +227,10 @@ public:
 
   void advanceGeneration(U previous, U next);
   std::string serializeSidecar(U slot, U generation, U activeInstance = 0,
-                               U savedAt = 0) const;
+                               U savedAt = 0, const TabMemory *tabs = nullptr) const;
   static U savedTime(Bytes prefix, U slot, U generation);
   SidecarStatus loadSidecar(Bytes data, U expectedSlot, U expectedGeneration,
-                            U loadedMap = 0, U loadedInstance = 0);
+                            U loadedMap = 0, U loadedInstance = 0, TabMemory *tabs = nullptr);
 };
 
 } // namespace ruina::pres

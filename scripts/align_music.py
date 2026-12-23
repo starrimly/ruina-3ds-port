@@ -42,6 +42,8 @@ def reference(root, name):
     else:
         raise ValueError("Music key not found")
     data = (root / filename).read_bytes()
+    if data[8:12] == struct.pack("<HH", 2, 24):
+        data = data[24:]
     if data[:8] != b"RUINAUD\0" or struct.unpack_from("<I", data, 16)[0] != count:
         raise ValueError("Audio header mismatch")
     pcm = np.empty(frames * channels, dtype=np.int16)

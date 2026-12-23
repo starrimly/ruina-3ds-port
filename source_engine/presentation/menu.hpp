@@ -18,6 +18,7 @@ struct SaveSlotSummary {
   U mapId = 0;
   int gold = 0;
   bool isQuick = false;
+  int leader = 0;
 };
 
 struct MenuActionResult {
@@ -31,12 +32,13 @@ struct MenuActionResult {
 };
 
 class MenuController {
+  bool stereoAvailable_ = true;
   bool open_ = false;
   bool subMenuMode_ = false;
   bool returnToTitle_ = false;
   TabCategory category_ = TabCategory::MainMenu;
   int tabIndex_ = 0;
-  int focusIndex_ = 0;
+  int focusIndex_ = 0, scrollAnchor_ = -1;
   bool awaitingConfirm_ = false;
   int pendingConfirmAction_ = -1;
   int pendingConfirmTarget_ = -1;
@@ -57,13 +59,15 @@ public:
   bool isOpen() const { return open_; }
   bool isSubMenu() const { return subMenuMode_; }
   bool returnsToTitle() const { return returnToTitle_; }
+  void setStereoAvailable(bool enabled) { stereoAvailable_ = enabled; }
   TabCategory category() const { return category_; }
   int focusIndex() const { return focusIndex_; }
   TabMemory &tabMemory() { return tabMemory_; }
   const TabMemory &tabMemory() const { return tabMemory_; }
 
-  void rememberScenery(const SceneView &view);
-  void clearScenery() { scenery_.clear(); }
+  bool rememberScenery(const SceneView &view);
+  std::string galleryData() const;
+  bool mergeGallery(Bytes data);
   void refreshSlotSummaries(SlotFiles *slots, const VM &vm, int onlySlot = -1);
   const std::array<SaveSlotSummary, 6> &slotSummaries() const { return slotSummaries_; }
   int newestSaveSlot() const;
@@ -72,7 +76,7 @@ public:
 
   void open(const VM &vm, U generation, TabCategory cat, bool isSubMenu = false,
             bool returnToTitle = false, int forcedTabIndex = -1);
-  void close(const VM &vm, U generation);
+  void close(const VM &vm, U generation, bool remember = true);
   void rollbackAbove(U generation) { tabMemory_.rollbackAbove(generation); }
 
   MenuActionResult handleIntent(const Intent &intent, VM &vm,
@@ -85,6 +89,7 @@ public:
 
   MenuView buildTitleView(int focusIdx, const UserPreferences &prefs) const;
   static MenuView buildCreditsView(const UserPreferences &prefs);
+  static int saleLimit(const VM &vm, int id);
   static MenuView buildShopView(const VM &vm, const BilingualStore &store,
                                 const UserPreferences &prefs, int shopTab,
                                 int focusIdx, bool awaitingConfirm);

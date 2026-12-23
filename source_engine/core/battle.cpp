@@ -2,6 +2,10 @@
 #include "battle_items.hpp"
 namespace ruina {
 namespace {
+int resourcePercent(int value, int maximum) {
+  return value <= 0 || maximum <= 0 ? 0 : std::max(1, value * 100 / maximum);
+}
+
 // 1 prevents acting. 2 and 3 replace commands with involuntary attacks.
 int restriction(const Archive &boot, const std::set<int> &states) {
   int forced = 0;
@@ -195,7 +199,7 @@ bool VM::checkTroopPages() {
       if (ei < 0 || ei >= int(fight.foes.size()) || !fight.foes[ei].maxHp)
         ok = false;
       else {
-        int pct = fight.foes[ei].hp * 100 / fight.foes[ei].maxHp;
+        int pct = resourcePercent(fight.foes[ei].hp, fight.foes[ei].maxHp);
         ok = pct >= g(11) && pct <= g(12);
       }
     }
@@ -204,7 +208,7 @@ bool VM::checkTroopPages() {
       if (!w.actors.count(aid) || !w.actors.at(aid).values[4])
         ok = false;
       else {
-        int pct = w.actors.at(aid).values[2] * 100 / w.actors.at(aid).values[4];
+        int pct = resourcePercent(w.actors.at(aid).values[2], w.actors.at(aid).values[4]);
         ok = pct >= g(14) && pct <= g(15);
       }
     }
@@ -368,7 +372,11 @@ VM::Battle::Plan VM::guestPlan(int id) {
         if (!group) score = value;
       }
     };
-    if (scope <= 1 && (flags & 1)) {
+    // Only count effects that can still change the target. Evaluate support
+    // deterministically so inspecting more skills does not advance the RNG.
+    const int states = sid ? int(word(sk, 44)) : 0;
+    auto stateAt = [&](int j) { return int(word(sk, 48 + 4 * (word(sk, 40) + j))); };
+    if (scope <= 1 && ((flags & 63) || states)) {
       bool first = true;
       for (size_t i = 0; i < fight.foes.size(); ++i) {
         const auto &enemy = fight.foes[i];
@@ -378,9 +386,31 @@ VM::Battle::Plan VM::guestPlan(int id) {
           hit -= foeStat(boot, enemy, 3) * phys / 40 + foeStat(boot, enemy, 4) * mag / 80;
         Bytes attr = sid ? sk.substr(48, word(sk, 40) * 4) : Bytes(weapon.attrs);
         hit = std::max(0, hit) * foeFactor(boot, enemy, attr) / 10000;
-        double value = hit >= enemy.hp ? 1.5 : double(hit) / enemy.hp;
-        value = std::max(0.0, value - cost / 4);
-        if (first) value = value * 1.5 + 0.5;
+        double value = 0;
+        if (flags & 1) {
+          value = hit >= enemy.hp ? 1.5 : double(hit) / enemy.hp;
+          value = std::max(0.0, value - cost / 4);
+          if (first) value = value * 1.5 + 0.5;
+        }
+        if (hit > 0) {
+          for (int stat = 0; stat < 4; ++stat) {
+            if (!(flags & (4 << stat))) continue;
+            int room = enemyStat(boot, enemy.enemy, stat + 2) / 2 + enemy.modifiers.stats[stat];
+            if (room > 0) value += 1.5 + 0.5 * std::min(room, hit) / room;
+          }
+        }
+        // A damaging skill already competes on expected damage. Do not
+        // score a secondary ailment as a second full action.
+        if (states && !(flags & (256 | 1))) {
+          auto ranks = boot.get(105000 + enemy.enemy);
+          for (int j = 0; j < states; ++j) {
+            int st = stateAt(j);
+            if (enemy.states.count(st)) continue;
+            int rank = st <= int(word(ranks)) ? int(word(ranks, 4 * st)) : 2;
+            int chance = int(word(boot.get(130000 + st), 4 * (2 + rank)));
+            if (chance) value += 1.25 + 0.9 * chance * word(sk, 28) / 10000.0;
+          }
+        }
         if (!sid && value > 0) value = 1.5 * value + w.random(0, 99) / 100.0;
         add(int(i), value);
         first = false;
@@ -388,13 +418,38 @@ VM::Battle::Plan VM::guestPlan(int id) {
     } else if (scope >= 2) {
       for (size_t i = 0; i < w.party.size(); ++i) {
         if ((scope == 2 && w.party[i] != id) || !battleAllyAllowed(3, sid, int(i))) continue;
-        auto &v = w.actors.at(w.party[i]).values;
-        if (v[2] == 0) add(int(i), 1 + power / 1000.0);
-        else if (flags & 1) add(int(i), double(std::min(amount, v[4] - v[2])) / v[4] - cost / 8);
+        const int pid = w.party[i];
+        const auto &ally = w.actors.at(pid);
+        const auto &v = ally.values;
+        if (!v[2]) {
+          add(int(i), 6.0 + power / 1000.0);
+          continue;
+        }
+        double value = 0;
+        if (flags & 1) value += double(std::min(amount, v[4] - v[2])) / v[4];
+        // Give MP to a depleted ally. For a single-target transfer, keep
+        // enough mana for another action instead of exhausting the caster.
+        if ((flags & 2) && pid != id && v[5] > 0 && v[3] * 4 <= v[5] && amount > 0 &&
+            (group || actor.values[3] - skillSpCost(sid, id) >= (maxMP + 3) / 4))
+          value += 1.1 + double(v[5] - v[3]) / v[5];
+        // Dedicated cures compete on ailments. Combined heals compete
+        // on HP restored, so incidental cleansing is not counted twice.
+        if (!(flags & 256) && !(flags & 1))
+          for (int j = 0; j < states; ++j)
+            if (ally.states.count(stateAt(j))) value += 2.5;
+        auto mods = fight.modifiers.find(pid);
+        for (int stat = 0; stat < 4; ++stat) {
+          if (!(flags & (4 << stat)) || amount <= 0) continue;
+          int bonus = mods == fight.modifiers.end() ? 0 : mods->second.stats[stat];
+          int base = actorAttr(boot, ally, stat + 6);
+          int room = std::min(base, 999 - base) - bonus;
+          if (room > 0) value += 1.8 + 0.6 * std::min(room, amount) / room;
+        }
+        add(int(i), value - cost / 8);
       }
     }
     if (target < 0 || (sid && score <= 0)) return;
-    if (sid) score += w.random(0, 99) / 100.0;
+    if (sid && (flags & 1)) score += w.random(0, 99) / 100.0;
     if (score > high || (!sid && score == high)) {
       high = score;
       best = {id, sid ? 3 : 0, target, sid};
@@ -414,11 +469,33 @@ bool VM::turn(Input in) {
   };
   while (fight.actorIdx < w.party.size() && !canAct(w.party[fight.actorIdx]))
     ++fight.actorIdx;
-  if (fight.actorIdx == w.party.size() && in.choice != 0 && !in.confirm)
+  if (in.cancel) {
+    while (!fight.plans.empty()) {
+      const int id = fight.plans.back().actor;
+      fight.plans.pop_back();
+      auto it = std::find(w.party.begin(),w.party.end(),id);
+      if (it != w.party.end() && canAct(id)) {
+        fight.actorIdx = size_t(it-w.party.begin());
+        break;
+      }
+    }
     return false;
+  }
+  size_t acting = fight.actorIdx;
+  if (acting == w.party.size()) {
+    if (in.choice == 2) {
+      if (!fight.escape || !fight.plans.empty()) return false;
+      acting = 0;
+      while (acting < w.party.size() && w.actors.at(w.party[acting]).values[2] <= 0)
+        ++acting;
+      if (acting == w.party.size()) return false;
+    } else if (in.choice != 0 && !in.confirm) {
+      return false;
+    }
+  }
 
-  if (fight.actorIdx < w.party.size()) {
-    int aid = w.party[fight.actorIdx];
+  if (acting < w.party.size()) {
+    int aid = w.party[acting];
     auto &hero = w.actors.at(aid);
     int action = in.choice;
     if (action == -1 && in.confirm)
@@ -551,7 +628,7 @@ bool VM::turn(Input in) {
       sum += w.actors.at(pid).values[2];
       msum += w.actors.at(pid).values[4];
     }
-    partyHpPct = msum > 0 ? sum * 100 / msum : 0;
+    partyHpPct = resourcePercent(sum, msum);
   }
 
   struct EnemyAct {
@@ -605,12 +682,12 @@ bool VM::turn(Input in) {
           break;
         }
         case 4: {
-          int pct = foe.hp * 100 / foe.maxHp;
+          int pct = resourcePercent(foe.hp, foe.maxHp);
           ok = pct >= p1 && pct <= p2;
           break;
         }
         case 5: {
-          int pct = foe.maxSp > 0 ? foe.sp * 100 / foe.maxSp : 0;
+          int pct = resourcePercent(foe.sp, foe.maxSp);
           ok = pct >= p1 && pct <= p2;
           break;
         }
@@ -648,10 +725,20 @@ bool VM::turn(Input in) {
     }
   }
 
+  auto stunned = [](const auto &states) {
+    return states.count(9) || states.count(10) || states.count(34);
+  };
+  auto consumeStun = [](auto &states, auto &turns) {
+    for (int st : {9, 10, 34}) {
+      states.erase(st);
+      turns.erase(st);
+    }
+  };
   struct Slot {
     bool hero;
     size_t idx;
     int initiative;
+    bool skipped = false;
   };
   std::vector<Slot> order;
   for (size_t i = 0; i < fight.plans.size(); i++) {
@@ -664,6 +751,20 @@ bool VM::turn(Input in) {
   for (size_t i = 0; i < enemyActs.size(); i++) {
     int es = std::max(1, foeStat(boot, fight.foes[enemyActs[i].fi], 5));
     order.push_back({false, i, es * w.random(100, 125)});
+  }
+  // No command was selected for a stunned unit. Keep its lost action in
+  // initiative order, except for foes excluded by a preemptive round.
+  for (int pid : w.party) {
+    auto &hero = w.actors.at(pid);
+    if (hero.values[2] > 0 && stunned(hero.states))
+      order.push_back({true, size_t(pid), battleActorStat(pid, 9) * w.random(100, 125), true});
+  }
+  if (!(fight.preemptive && fight.round == 1)) {
+    for (size_t i = 0; i < fight.foes.size(); ++i) {
+      auto &foe = fight.foes[i];
+      if (foe.present() && stunned(foe.states))
+        order.push_back({false, i, foeStat(boot, foe, 5) * w.random(100, 125), true});
+    }
   }
   std::stable_sort(order.begin(), order.end(), [](const Slot &a, const Slot &b) {
     return a.initiative > b.initiative;
@@ -774,12 +875,14 @@ bool VM::turn(Input in) {
       return;
     auto stData = boot.get(130000 + st);
     int prob = int(word(stData, 4 * (2 + actorStateRank(aid, st))));
+    int protection = 0;
     for (int j = 11; j < 15; ++j) {
       int gear = hero.values[j];
       if (equipmentStateChance(gear) && word(boot.get(50000 + gear)) != 1 &&
           itemHasState(boot.get(85000 + gear), st))
-        prob = prob * (100 - equipmentStateChance(gear)) / 100;
+        protection = std::max(protection, int(equipmentStateChance(gear)));
     }
+    prob = prob * (100 - protection) / 100;
     if (w.random(1, 100) <= prob) {
       if (st == 1) {
         hurtActor(aid, hero.values[2]);
@@ -790,7 +893,12 @@ bool VM::turn(Input in) {
       fight.actorStateTurns[aid][st] = 0;
     }
   };
+  auto foeGuarding = [&](const Foe &target) {
+    return target.guarding && !restriction(boot, target.states);
+  };
   auto heroGuarding = [&](int aid) {
+    if (restriction(boot, w.actors.at(aid).states))
+      return false;
     for (auto &p : fight.plans)
       if (p.actor == aid && p.action == 1)
         return true;
@@ -820,6 +928,10 @@ bool VM::turn(Input in) {
     });
   };
 
+  auto supportAmount = [&](int base, int variance) {
+    const int spread = variance * base / 20;
+    return std::max(0, base + (spread ? w.random(-spread, spread) : 0));
+  };
   auto useSkillOnFoe = [&](int aid, int skId, Foe &foe, int &factor) {
     auto sk = boot.get(120000 + skId);
     int power = int(word(sk, 12)), phys = int(word(sk, 16)),
@@ -834,11 +946,11 @@ bool VM::turn(Input in) {
       int base = power + battleActorStat(aid, 6) * phys / 20 - edef * phys / 40 +
                  battleActorStat(aid, 8) * mag / 40 - espi * mag / 80;
       base = std::max(0, base);
-      int spread = var * base / 10;
+      int spread = var * base / 20;
       int dmg = std::max(0, base + (spread ? w.random(-spread, spread) : 0));
       factor = foeFactor(boot, foe, sk.substr(48, nattr * 4));
       dmg = std::clamp(int(int64_t(dmg) * factor / 10000), 0, 999);
-      if (foe.guarding)
+      if (foeGuarding(foe))
         dmg /= 2;
       int hp = flags & 1 ? hurtFoe(foe, dmg) : 0;
       int mp = flags & 2 ? std::min(foe.sp, dmg) : 0;
@@ -869,12 +981,22 @@ bool VM::turn(Input in) {
   for (auto &s : order) {
     if (aliveHeroes().empty() || fight.presentCount() == 0)
       break;
+    if (s.skipped) {
+      if (s.hero)
+        consumeStun(w.actors.at(int(s.idx)).states, fight.actorStateTurns[int(s.idx)]);
+      else
+        consumeStun(fight.foes[s.idx].states, fight.foes[s.idx].stateTurns);
+      continue;
+    }
     if (s.hero) {
       auto plan = fight.plans[s.idx];
       auto &hero = w.actors.at(plan.actor);
       const int forced = restriction(boot, hero.states);
-      if (hero.values[2] <= 0 || forced == 1)
+      if (hero.values[2] <= 0 || forced == 1) {
+        if (stunned(hero.states))
+          consumeStun(hero.states, fight.actorStateTurns[plan.actor]);
         continue;
+      }
       if (forced)
         plan.action = 0;
       int spd = battleActorStat(plan.actor, 9);
@@ -933,9 +1055,9 @@ bool VM::turn(Input in) {
             using Stroke = BattleLogEvent::Stroke;
             report.stroke = weapons.twice ? Stroke::Swift : heavy ? Stroke::Heavy :
                             swift ? Stroke::Swift : Stroke::Normal;
-            report.guarded = foe.guarding && dmg > 0;
+            report.guarded = foeGuarding(foe) && dmg > 0;
             report.weakness = factor > 10000 && dmg > 0;
-            int loss = hurtFoe(foe, foe.guarding ? dmg / 2 : dmg);
+            int loss = hurtFoe(foe, foeGuarding(foe) ? dmg / 2 : dmg);
             for (int id : weapons.ids) {
               int chance = equipmentStateChance(id);
               if (!foe.hp || !loss || !chance)
@@ -1009,7 +1131,7 @@ bool VM::turn(Input in) {
                                       dealt ? 0 : mp ? 4 : (word(sk, 32) & 1) ? 0 : 5, foe.defeated, !landed});
             auto &result = fight.turnLogs.back();
             result.weakness = factor > 10000 && result.value > 0;
-            result.guarded = foe.guarding && result.value > 0;
+            result.guarded = foeGuarding(foe) && result.value > 0;
             if (word(sk, 20) || !word(sk, 16)) result.stroke = BattleLogEvent::Stroke::Spell;
             result.changes.swap(changes);
           }
@@ -1032,6 +1154,10 @@ bool VM::turn(Input in) {
               int flags = int(word(sk, 32));
               int amount = int(word(sk, 12)) + battleActorStat(plan.actor, 8) * int(word(sk, 20)) / 40 +
                            battleActorStat(plan.actor, 6) * int(word(sk, 16)) / 20;
+              const int hit = int(word(sk, 28));
+              if (hit < 100 && w.random(1, 100) > hit)
+                continue;
+              amount = supportAmount(amount, int(word(sk, 24)));
               modify(fight.modifiers[pid], sid, sk, amount, 1,
                      [&](int i) { return actorAttr(boot, ally, i + 6); });
               if (flags & 1)
@@ -1064,8 +1190,10 @@ bool VM::turn(Input in) {
       auto act = enemyActs[s.idx];
       auto &foe = fight.foes[act.fi];
       const int forced = restriction(boot, foe.states);
-      if (!foe.present() || forced == 1)
+      if (!foe.present() || forced == 1) {
+        consumeStun(foe.states, foe.stateTurns);
         continue;
+      }
       int es = foeStat(boot, foe, 5);
       if (forced == 3) {
         int pick = w.random(1, fight.presentCount());
@@ -1079,7 +1207,7 @@ bool VM::turn(Input in) {
                            enemyStat(boot, foe.enemy, 10), es, foeStat(boot, ally, 5),
                            foe.charged ? 20000 : 10000, 0, false, false, &report);
           foe.charged = false;
-          int loss = hurtFoe(ally, ally.guarding ? dmg / 2 : dmg);
+          int loss = hurtFoe(ally, foeGuarding(ally) ? dmg / 2 : dmg);
           if (t < 32 && loss)
             fight.foeHitFlashMask |= (1u << t);
           report.value = loss;
@@ -1147,7 +1275,7 @@ bool VM::turn(Input in) {
                          hdef * phys / 40 + foeStat(boot, foe, 4) * mag / 40 -
                          hspi * mag / 80;
               base = std::max(0, base);
-              int spread = var * base / 10;
+              int spread = var * base / 20;
               dmg = std::max(0, base + (spread ? w.random(-spread, spread) : 0));
               int factor = heroFactor(pid, sk.substr(48, nattr * 4));
               dmg = std::clamp(int(int64_t(dmg) * factor / 10000), 0, 999);
@@ -1181,10 +1309,13 @@ bool VM::turn(Input in) {
             for (auto &f : fight.foes)
               if (f.present() && f.hp * recipient->maxHp < recipient->hp * f.maxHp)
                 recipient = &f;
-          int amount = power + foeStat(boot, foe, 2) * phys / 20 + foeStat(boot, foe, 4) * mag / 40;
+          const int baseAmount = power + foeStat(boot, foe, 2) * phys / 20 + foeStat(boot, foe, 4) * mag / 40;
           for (auto &f : fight.foes) {
             if (!f.present() || (scope != 4 && &f != recipient))
               continue;
+            if (hit < 100 && w.random(1, 100) > hit)
+              continue;
+            const int amount = supportAmount(baseAmount, var);
             const int oldHp = f.hp, oldSp = f.sp;
             if (flags & 1)
               f.hp = std::min(f.maxHp, f.hp + amount);
@@ -1255,14 +1386,27 @@ bool VM::turn(Input in) {
 
   // Passive losses and timed release also apply to enemies.
   auto ageStates = [&](std::set<int> &states, std::map<int, int> &turns,
-                       int &hp, int maxHp, int &mp, int maxMp) {
+                       int &hp, int maxHp, int &mp, int maxMp, int actor, int index) {
     for (auto it = states.begin(); it != states.end();) {
       int st = *it;
       auto sd = boot.get(130000 + st);
+      if (st == 9 || st == 10 || st == 34) {
+        ++it;
+        continue;
+      }
+      const int oldHp = hp, oldMp = mp;
       if (word(sd, 48) == 0)
         hp = std::max(1, hp - maxHp * int(word(sd, 52)) / 100 - int(word(sd, 56)));
       if (word(sd, 60) == 0)
         mp = std::max(0, mp - maxMp * int(word(sd, 64)) / 100 - int(word(sd, 68)));
+      auto logLoss = [&](int amount, int type) {
+        if (amount > 0)
+          recordAction({BattleLogEvent::Kind::StateDamage, actor, index,
+                        actor ? 0u : U(fight.foes[index].enemy), st, amount, type,
+                        false, false, false, actor});
+      };
+      logLoss(oldHp - hp, 0);
+      logLoss(oldMp - mp, 2);
       int hold = int(word(sd, 28)), prob = int(word(sd, 32));
       if (++turns[st] > hold && prob > 0 && w.random(1, 100) <= prob) {
         turns.erase(st);
@@ -1276,11 +1420,12 @@ bool VM::turn(Input in) {
     auto &hero = w.actors.at(pid);
     auto &v = hero.values;
     if (v[2] > 0)
-      ageStates(hero.states, fight.actorStateTurns[pid], v[2], v[4], v[3], v[5]);
+      ageStates(hero.states, fight.actorStateTurns[pid], v[2], v[4], v[3], v[5], pid, -1);
   }
   for (auto &foe : fight.foes)
     if (foe.present())
-      ageStates(foe.states, foe.stateTurns, foe.hp, foe.maxHp, foe.sp, foe.maxSp);
+      ageStates(foe.states, foe.stateTurns, foe.hp, foe.maxHp, foe.sp, foe.maxSp,
+                0, int(&foe - fight.foes.data()));
 
   // A troop page can yield text before returning to command input.
   // Retire the completed orders first, including their item reservations.

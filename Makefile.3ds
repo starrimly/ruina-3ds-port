@@ -14,17 +14,17 @@ BUILD       := work/build_3ds
 ROMFS       ?= baked_romfs
 
 APP_TITLE       := Ruina 3DS
-APP_DESCRIPTION := 废都物语 3DS 原生移植
+APP_DESCRIPTION := 废都物语 3DS v2.0 RC5
 APP_AUTHOR      := RUINA-3DS
 APP_ICON        := assets_native/icon.png
 
 ARCH        := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp -mtp=soft
 # NOTE: Do NOT pass -fno-exceptions because source_engine/core uses std::runtime_error.
-CFLAGS      := -g -Wall -Wextra -Werror -Os -mword-relocations -ffunction-sections $(ARCH) -D__3DS__
+CFLAGS      := -g -Wall -Wextra -Werror -Os -mword-relocations -ffunction-sections $(ARCH) -D__3DS__ -DRUINA_OPUS
 CXXFLAGS    := $(CFLAGS) -fno-rtti -fdata-sections -std=gnu++17
 LDFLAGS     := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(BUILD)/ruina-3ds.map -Wl,--gc-sections
 
-LIBS        := -lcitro2d -lcitro3d -lctru -lm
+LIBS        := -lcitro2d -lcitro3d -lctru -lopus -lm
 PORTLIBS    ?= $(DEVKITPRO)/portlibs/3ds
 LIBDIRS     := $(CTRULIB) $(PORTLIBS)
 
@@ -46,6 +46,8 @@ export LD   := $(CXX)
 
 all: $(TARGET).elf $(TARGET).3dsx dist/icon.smdh
 
+# The save reader validates thousands of bounded integers on every slot preview.
+$(BUILD)/source_engine/core/save.o: CXXFLAGS += -O2
 $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INCLUDE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@

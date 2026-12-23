@@ -1,4 +1,5 @@
 #include "renderer_3ds.hpp"
+#include "map_tiles_3ds.hpp"
 #include "../../core/event_media.hpp"
 #include <algorithm>
 #include <array>
@@ -14,7 +15,7 @@ namespace {
 
 // --- Hand-drawn Gamebook Color Palette (docs/EXPERIENCE.md + docs/SCREEN_STUDY.html) ---
 constexpr u32 kPaperTop = C2D_Color32(0xEF, 0xE5, 0xCE, 0xFF);
-constexpr u32 kPaperBase = C2D_Color32(255, 235, 215, 255);
+constexpr u32 kPaperBase = C2D_Color32(232, 220, 192, 255);
 constexpr u32 kPaperCardTop = C2D_Color32(0xF5, 0xED, 0xDA, 0xFF);
 constexpr u32 kPaperCardBot = C2D_Color32(0xEB, 0xDF, 0xC4, 0xFF);
 constexpr u32 kPaperRecessed = C2D_Color32(0xDC, 0xCE, 0xAE, 0xFF);
@@ -113,17 +114,6 @@ std::string pickLang(ruina::pres::Language lang, const char *zh, const char *ja,
     return bi ? bi : (std::string(ja) + "/" + zh);
   }
   return zh;
-}
-
-// The expedition symbols use the same four-frame walking cycle as the
-// original fixed-direction, animated event. Other pages keep their pattern.
-uint8_t markerPattern(const ruina::pres::SceneView &sv, const ruina::pres::EventSpriteView &e) {
-  if (sv.chipsetName == "廃都迷宮チップセット" &&
-      e.charName == "廃都キャラクター2" && e.charIndex == 3) {
-    static constexpr uint8_t cycle[] = {1, 2, 1, 0};
-    return cycle[(sv.animationTick / 12) % 4];
-  }
-  return e.pattern;
 }
 
 float lampShade(const ruina::pres::SceneView &sv) {
@@ -399,28 +389,29 @@ void Renderer3DS::drawMeterBar(float x, float y, float w, float h, int cur, int 
 void Renderer3DS::drawHeaderRibbon(const ruina::pres::SceneView &sv, const std::string &title,
                                   bool showGold) {
   drawRule(13, 31, 294, 0.18f);
+  const int base = 24, small = base - font_.baseline(0, 12);
   int available = showGold ? 164 : 238;
   if (sv.mode == ruina::pres::SceneMode::Explore && sv.dayCount > 0 && !sv.mapName.empty()) {
     auto day = sv.language == ruina::pres::Language::Ja ? std::to_string(sv.dayCount) + "日目"
                                                        : "第" + std::to_string(sv.dayCount) + "日";
-    drawTextRight(193, 11, 66, kInkSoft, 0, 12, day, 0.24f);
+    drawTextRight(193, small, 66, kInkSoft, 0, 12, day, 0.24f);
     available = 110;
   }
   auto size = font_.measureWidth(headingFamily(), 16, title) <= available ? 16 : 12;
-  drawTextSmart(17, size == 16 ? 8 : 11, available, kInk, headingFamily(), size, title, 1, 0.24f);
+  drawTextSmart(17, base - font_.baseline(headingFamily(), size), available, kInk, headingFamily(), size, font_.fitLine(headingFamily(), size, title, available), 1, 0.24f);
   if (showGold)
-    drawTextRight(257, 11, 62, kInkSoft, 0, 12, std::to_string(sv.gold) + " G", 0.24f);
+    drawTextRight(257, small, 62, kInkSoft, 0, 12, std::to_string(sv.gold) + " G", 0.24f);
   auto tag = pickLang(sv.language, "L 中文", "L 日本語", "L 对照");
   if (sv.pressed.is(Control::Language))
     C2D_DrawRectSolid(266, 8, 0.20f, 42, 20, kAccentSoft);
-  drawTextCentered(288, 10, 48, kAccent, 0, 12, tag, 0.24f);
+  drawTextCentered(288, small, 48, kAccent, 0, 12, tag, 0.24f);
 }
 
 void Renderer3DS::drawDiagOverlay(const DiagOverlayInfo &diag) {
   if (!diag.visible)
     return;
-  C2D_DrawRectSolid(6.0f, 6.0f, 0.90f, 308.0f, 108.0f, C2D_Color32(0x10, 0x0E, 0x14, 0xE6));
-  drawRectFrame(6.0f, 6.0f, 308.0f, 108.0f, 1.0f, kFocus, 0.91f);
+  C2D_DrawRectSolid(6.0f, 6.0f, 0.90f, 308.0f, 168.0f, C2D_Color32(0x10, 0x0E, 0x14, 0xE6));
+  drawRectFrame(6.0f, 6.0f, 308.0f, 168.0f, 1.0f, kFocus, 0.91f);
   char line1[128], line2[128], line3[128], line4[128];
   std::snprintf(line1, sizeof(line1), "DIAG [%s / %s]  FPS: %.1f", diag.modelName, diag.tier,
                 double(diag.fps));
@@ -438,16 +429,24 @@ void Renderer3DS::drawDiagOverlay(const DiagOverlayInfo &diag) {
   drawTextSmart(12.0f, 32.0f, 296.0f, kWhiteWarm, 0, 12, line2, 1, 0.94f);
   drawTextSmart(12.0f, 52.0f, 296.0f, kWhiteWarm, 0, 12, line3, 1, 0.94f);
   drawTextSmart(12.0f, 72.0f, 296.0f, kWhiteWarm, 0, 12, line4, 1, 0.94f);
+  std::snprintf(line1, sizeof(line1), "P50 %u P95 %u P99 %u switch %u ms",
+                diag.p50, diag.p95, diag.p99, diag.transition);
+  drawTextSmart(12, 112, 296, kWhiteWarm, 0, 12, line1, 1, .94f);
+  std::snprintf(line1, sizeof(line1), "Heap %u KiB   Linear free %u KiB", diag.heap/1024, diag.linear/1024);
+  drawTextSmart(12, 132, 296, kWhiteWarm, 0, 12, line1, 1, .94f);
+  std::snprintf(line1, sizeof(line1), "NDSP %08x CSND %08x", unsigned(diag.audio.ndspRc), unsigned(diag.audio.csndRc));
+  drawTextSmart(12, 152, 296, kWhiteWarm, 0, 12, line1, 1, .94f);
   std::snprintf(line1, sizeof(line1), "SE errors %lu    Release SELECT+R to hide",
                 static_cast<unsigned long>(diag.audio.seErrors));
   drawTextSmart(12.0f, 92.0f, 296.0f, kBorderInner, 0, 12, line1, 1, 0.94f);
 }
 
 void Renderer3DS::drawTileFromChipset(const TexEntry *cs, uint16_t tileId, uint32_t tick, float x,
-                                      float y, float scale, float depth) {
+                                      float y, float scale, float depth, float alpha) {
   if (!cs || tileId == 10000)
     return;
-  int anim = int((tick / 18u) % 3u);
+  constexpr int water[] = {0, 1, 2, 1};
+  int anim = water[(tick / 18u) % 4u];
   int col = -1, row = -1;
   if (tileId >= 5000 && tileId < 5096) {
     int idx = int(tileId - 5000);
@@ -476,23 +475,30 @@ void Renderer3DS::drawTileFromChipset(const TexEntry *cs, uint16_t tileId, uint3
     row = 12;
   } else if (tileId < 3150) {
     col = 3 + int(tileId - 3000) / 50;
-    row = 4 + anim;
+    row = 4 + int((tick / 6u) % 4u);
   } else if (tileId >= 4000 && tileId < 4600) {
-    int a = int(tileId - 4000) / 50;
-    if (a < 8) {
-      col = 6 + (a % 2) * 3 + 1;
-      row = (a / 2) * 4 + 1;
-    } else {
-      int b = a - 8;
-      col = (b % 2) * 3 + 1;
-      row = 8 + (b / 2) * 4 + 1;
+    C2D_ImageTint tint{};
+    if (alpha < 1.f)
+      C2D_AlphaImageTint(&tint, alpha);
+    for (int q = 0; q < 4; ++q) {
+      const auto src = ruina::platform3ds::tiles::quadrant(tileId, q);
+      if (src.x + 8 > cs->origW || src.y + 8 > cs->origH)
+        return;
+      auto sub = TexCache3DS::subRect(*cs, src.x, src.y, 8, 8);
+      C2D_Image image{const_cast<C3D_Tex *>(&cs->tex), &sub};
+      C2D_DrawImageAt(image, x + (q % 2) * 8 * scale, y + (q / 2) * 8 * scale,
+                      depth, alpha < 1.f ? &tint : nullptr, scale, scale);
     }
+    return;
   }
   if (col < 0 || row < 0 || col * 16 + 16 > cs->origW || row * 16 + 16 > cs->origH)
     return;
   Tex3DS_SubTexture sub = TexCache3DS::subRect(*cs, col * 16, row * 16, 16, 16);
   C2D_Image img{const_cast<C3D_Tex *>(&cs->tex), &sub};
-  C2D_DrawImageAt(img, x, y, depth, nullptr, scale, scale);
+  C2D_ImageTint tint{};
+  if (alpha < 1.f)
+    C2D_AlphaImageTint(&tint, alpha);
+  C2D_DrawImageAt(img, x, y, depth, alpha < 1.f ? &tint : nullptr, scale, scale);
 }
 
 void Renderer3DS::drawCharSprite(const std::string &name, int charIdx, uint8_t dir, uint8_t pat,
@@ -723,22 +729,69 @@ void Renderer3DS::drawMapTerrain(const ruina::pres::SceneView &sv, float x, floa
       float left = x + begin * 16, width = (c - begin) * 16;
       C2D_DrawRectSolid(left, (r * 16 - dy), 0.20f, width, 16, C2D_Color32(255, 235, 215, 255));
       if (!sv.pureMode) {
-        // Sparse pencil hatching follows the revealed edge, never sampling
-        // anything in the masked part of the map.
-        constexpr u32 ink = C2D_Color32(103, 72, 53, 48);
-        constexpr u32 fade = C2D_Color32(103, 72, 53, 0);
-        if (c < cols - 1 && width > 0) {
-          for (int j = 0; j < 16; j += 3) {
-            int len = 3 + (r * 7 + j * 5) % 9;
-            C2D_DrawLine(left + width - len, (r * 16 - dy) + j + 3, fade,
-                         left + width, (r * 16 - dy) + j, ink, 1, 0.205f);
-          }
+        constexpr u32 ink = C2D_Color32(83, 54, 37, 38);
+        constexpr u32 fade = C2D_Color32(83, 54, 37, 0);
+        const int y = r * 16 - dy;
+        if (begin > 0)
+          C2D_DrawRectangle(left, y, .205f, 6, 16, ink, fade, ink, fade);
+        if (c < cols)
+          C2D_DrawRectangle(left + width - 6, y, .205f, 6, 16, fade, ink, fade, ink);
+        for (int j = begin; j < c; ++j) {
+          if (r > 0 && !paper(j, r - 1))
+            C2D_DrawRectangle(x + j * 16, y, .205f, 16, 6, ink, ink, fade, fade);
+          if (r + 1 < rows && !paper(j, r + 1))
+            C2D_DrawRectangle(x + j * 16, y + 10, .205f, 16, 6, fade, fade, ink, ink);
         }
       }
     }
   }
   if (compass)
-    drawCompass(x + 55, 69, 0.21f);
+    drawCompass(x + 55, 69 - dy, 0.21f);
+}
+
+void Renderer3DS::drawEventLayer(const ruina::pres::SceneView &sv, float origin,
+                                 uint8_t layer, float depth) {
+  using Marker = ruina::pres::EventSpriteView::Marker;
+  const TexEntry *tiles = nullptr;
+  // Smooth, non-vanishing rim around the original animated ink.
+  const float pulse = .5f - .5f * std::cos(float((sv.animationTick + 6) % 48) * (6.2831853f / 48));
+  for (const auto &e : sv.eventSprites) {
+    if (e.layer != layer) continue;
+    float x = e.x * 16 - sv.seenBounds.minWx + e.offsetX;
+    float y = e.y * 16 - sv.seenBounds.minWy + e.offsetY;
+    if (x < -24 || x > 328 || y < -32 || y > 248) continue;
+    x += origin;
+    if (auto tile = e.tileId()) {
+      if (!tiles) tiles = tex_.get("ChipSet", sv.chipsetName);
+      drawTileFromChipset(tiles, tile, sv.tick, x, y, 1, depth,
+                          (e.translucent ? .55f : 1.f) * e.opacity / 255.f);
+      continue;
+    }
+    const bool enhance = !sv.pureMode && e.marker != Marker::None &&
+                         !e.translucent && e.opacity == 255;
+    const float cx = x + e.markerX, cy = y + e.markerY;
+    if (enhance) {
+      const u32 halo = C2D_Color32(255, u8(205 + 48 * pulse), u8(110 + 110 * pulse),
+                                   u8(110 + 145 * pulse));
+      // Stepped edges keep the outline crisp on the native pixel grid.
+      C2D_DrawRectSolid(cx - 5, cy - 3, depth, 10, 7, halo);
+      C2D_DrawRectSolid(cx - 3, cy - 5, depth, 6, 11, halo);
+      C2D_DrawRectSolid(cx - 4, cy - 2, depth, 8, 5, kInk);
+      C2D_DrawRectSolid(cx - 3, cy - 3, depth, 6, 7, kInk);
+      C2D_DrawRectSolid(cx - 2, cy - 4, depth, 4, 9, kInk);
+    }
+    drawCharSprite(e.charName, e.charIndex, e.dir, e.frame(sv.animationTick),
+                   e.translucent, x, y, 1.f, depth, e.opacity);
+    if (enhance)
+      C2D_DrawRectSolid(cx - 2, cy - 1, depth, 4, 3, C2D_Color32(255, 248, 188, u8(180 * pulse)));
+    if (enhance && e.marker == Marker::Alert) {
+      // Only the original exclamation frames' sheet slots get this accent.
+      const float top = cy - 8 - (pulse > .75f ? 1 : 0);
+      C2D_DrawRectSolid(cx + 3, top - 1, depth, 4, 11, kWhiteWarm);
+      C2D_DrawRectSolid(cx + 4, top, depth, 2, 6, kAccent);
+      C2D_DrawRectSolid(cx + 4, top + 7, depth, 2, 2, kAccent);
+    }
+  }
 }
 
 void Renderer3DS::drawUpperTiles(const ruina::pres::SceneView &sv, float x, float depth) {
@@ -836,9 +889,9 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
           C2D_DrawImageAt(img,fx,cy+c.y-48*scale,depth,&tint,scale,scale);
         }
       };
-      if (sv.effectGlobal) drawClip(200, sv.battle.active ? 80 : 120, 0);
+      if (sv.effectGlobal) drawClip(200 + shakeX, sv.battle.active ? 80 : 120, 0);
       else if (!sv.battle.active)
-        drawClip(48 + int(sv.playerX)*16 - sv.seenBounds.minWx,
+        drawClip(48 + shakeX + int(sv.playerX)*16 - sv.seenBounds.minWx,
                  int(sv.playerY)*16 - sv.seenBounds.minWy,16);
       else for (size_t i = 0; i < sv.battle.enemies.size(); ++i) {
         const auto &foe = sv.battle.enemies[i];
@@ -913,14 +966,14 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
       const auto &e = sv.battle.enemies[i];
       if (!e.present)
         continue;
-      const TexEntry *mon = tex_.get("Monster", e.battlerName);
+      const TexEntry *mon = tex_.get("Monster", e.hue ? e.battlerName + "#" + std::to_string(e.hue % 360) : e.battlerName);
       float cx = (e.screenX > 0 ? 40.0f + float(e.screenX) : (96.0f + float(i) * 68.0f)) + chrOff;
       float cy = e.screenY > 0 ? float(e.screenY) : 116.0f;
       float bw = mon ? float(mon->origW) : 48.0f;
       float bh = mon ? float(mon->origH) : 48.0f;
       if (i < halfHeights.size()) {
         halfHeights[i] = bh * 0.5f;
-        if (cx - bw * .5f >= 48 && cx + bw * .5f <= 352)
+        if (cx - chrOff - bw * .5f >= 48 && cx - chrOff + bw * .5f <= 352)
           cx += eyeSign * .5f * sv.stereo.enemyPlane(cy + bh * .5f);
         enemyX[i] = cx;
       }
@@ -1042,8 +1095,9 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
           drawFacePortrait({p.faceName, p.faceIndex, false, false}, 54, 176, 48, 0.42f);
           drawRectFrame(53, 175, 50, 50, 1, paper ? kBorderOuter : kFocus, 0.43f);
         }
-        drawTextSmart(113, 168, 167, ink, headingFamily(), 14,
-                      font_.fitLine(headingFamily(), 14, p.name, 167), 1, 0.43f);
+        const int namePx = font_.measureWidth(headingFamily(), 14, p.name) <= 167 ? 14 : 12;
+        drawTextSmart(113, namePx == 14 ? 168 : 170, 167, ink, headingFamily(), namePx,
+                      p.displayName(font_, headingFamily(), namePx, 167), 1, 0.43f);
         drawTextRight(346, 170, 65, accent, 0, 12, "Lv " + std::to_string(p.level), 0.43f);
         std::string status = p.stateNames.empty() ? p.title : p.stateNames.front();
         if (b.targetingParty && b.previewTarget >= 0 && b.previewTarget < int(sv.party.size())) {
@@ -1072,47 +1126,41 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
     }
   } else {
     // Explore / Message / Choice / MapExpanded / Menu / Credits
+    if (shakeX != 0) {
+      const u32 edge = C2D_Color32(29, 24, 22, 255);
+      C2D_DrawRectSolid(shakeX > 0 ? 40.f : 360.f + shakeX, 0, .08f, std::abs(shakeX), 240, edge);
+    }
     drawMapTerrain(sv, 40.0f + mapOff, eyeSign);
 
-    // Layer 3: Visible Event Sprites (sorted by layer then Y) & Player
-    auto drawEventsLayer = [&](uint8_t targetLayer, float zDepth) {
-      for (const auto &es : sv.eventSprites) {
-        if (es.layer != targetLayer || es.charName.empty())
-          continue;
-        float sx = 40.0f + float(es.x * 16 - sv.seenBounds.minWx + es.offsetX) + chrOff;
-        float sy = float(es.y * 16 - sv.seenBounds.minWy + es.offsetY);
-        if (sx < 16.0f || sx > 368.0f || sy < -32.0f || sy > 248.0f)
-          continue;
-        drawCharSprite(es.charName, es.charIndex, es.dir, markerPattern(sv, es), es.translucent, sx, sy, 1.0f,
-                       zDepth, es.opacity);
-      }
-    };
-    drawEventsLayer(0, 0.26f); // Below hero
-    drawEventsLayer(1, 0.30f); // Same level as hero
+    drawEventLayer(sv, 40.f + chrOff, 0, 0.26f);
+    drawEventLayer(sv, 40.f + chrOff, 1, 0.30f);
 
     // Player sprite + Classic White Exploration Cursor Box
     if (sv.playerVisible && sv.mapWidth > 0 && sv.mapHeight > 0) {
-      float pxChar = 40.0f + float(int(sv.playerX) * 16 - sv.seenBounds.minWx + sv.playerOffsetX) + chrOff;
       float pxMap = 40.0f + float(int(sv.playerX) * 16 - sv.seenBounds.minWx + sv.playerOffsetX) + mapOff;
       float py = float(int(sv.playerY) * 16 - sv.seenBounds.minWy + sv.playerOffsetY);
-      if (!sv.playerCharset.empty()) {
+      const bool cursor = sv.mode == ruina::pres::SceneMode::Explore ||
+                          sv.mode == ruina::pres::SceneMode::MapExpanded ||
+                          sv.mode == ruina::pres::SceneMode::MapAnnotate;
+      // The default hero sheet is itself a white box. Its walking frames
+      // shift by one pixel, producing a second, vibrating edge under ours.
+      const bool box = sv.playerCharset == "廃都キャラクター" && sv.playerCharIndex == 0;
+      if (!sv.playerCharset.empty() && !(cursor && box)) {
         drawCharSprite(sv.playerCharset, sv.playerCharIndex, uint8_t(sv.playerDir), uint8_t(sv.playerPattern), false,
-                       pxChar, py, 1.0f, 0.32f);
+                       pxMap, py, 1.0f, 0.32f);
       }
       // Classic White Exploration Box sits strictly on the mapPaper stereo plane (EXPERIENCE.md §4)
-      if (sv.mode == ruina::pres::SceneMode::Explore ||
-          sv.mode == ruina::pres::SceneMode::MapExpanded ||
-          sv.mode == ruina::pres::SceneMode::MapAnnotate) {
+      if (cursor && (box || sv.playerCharset.empty())) {
         drawRectFrame(pxMap - 1.0f, py - 1.0f, 18.0f, 18.0f, 1.0f,
-                      C2D_Color32(0x10, 0x0E, 0x14, 0xA8), 0.335f);
+                      kDarkShadow, 0.335f);
         u8 alpha = sv.pureMode ? 0xFF
                                : u8(215 + int(40.0f * (0.5f + 0.5f * std::sin(float(sv.tick) * 0.14f))));
-        drawRectFrame(pxMap, py, 16.0f, 16.0f, 1.8f, C2D_Color32(0xFF, 0xFF, 0xFF, alpha), 0.34f);
+        drawRectFrame(pxMap, py, 16.0f, 16.0f, 2.f, C2D_Color32(0xFF, 0xFF, 0xFF, alpha), 0.34f);
       }
     }
 
     drawUpperTiles(sv, 40.0f + mapOff, 0.36f);
-    drawEventsLayer(2, 0.38f); // Above hero
+    drawEventLayer(sv, 40.f + chrOff, 2, 0.38f);
 
     // World::pictures is ordered by id. Avoid sorting/allocating per eye.
     for (size_t idx = 0; idx < sv.activePictures.size(); ++idx) {
@@ -1142,7 +1190,8 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
         // Keep caption plates and edge-to-edge pictures on the reading plane.
         const bool caption = pic.id == 25 || pic.id == 20;
         const float side = std::min(float(pic.x), 320.f - float(pic.x)) - pw * .5f;
-        float pOff = (caption || side < 8.f || pw >= 300.f) ? 0.f : fgOff;
+        float depthMix = std::clamp(std::min(side / 12.f, (300.f - pw) / 24.f), 0.f, 1.f);
+        float pOff = caption ? 0.f : shakeX + (fgOff - shakeX) * depthMix * depthMix * (3 - 2 * depthMix);
         float dx = std::floor(40.0f + float(pic.x) - pw * 0.5f + pOff + 0.5f);
         float dy = std::floor(float(pic.y) - ph * 0.5f + 0.5f);
         // The original HUD instructions centre an 18/26-pixel plate at
@@ -1182,7 +1231,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
     }
 
     // Subtle Foreground Weather (Rain=1 / Snow=2) on fgOff plane, disabled in pureMode
-    if (!sv.pureMode && sv.weatherType > 0 && sv.weatherStrength > 0) {
+    if (sv.weatherType > 0 && sv.weatherStrength > 0) {
       int count = std::clamp(sv.weatherStrength * 10, 8, 30);
       for (int i = 0; i < count; ++i) {
         float wx = 44.0f + std::fmod(float(i * 47 + sv.tick * (sv.weatherType == 1 ? 3 : 1)), 312.0f) + fgOff;
@@ -1199,28 +1248,42 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
 
   if (!sv.battle.active) drawEffect(0.455f);
   // --- Screen Tone / Fade / Flash Overlays (clipped to 320x240 game viewport) ---
+  // Apply the scene tint underneath every transition frame, including the last.
+  const int low = std::min({sv.screenToneR, sv.screenToneG, sv.screenToneB, 100});
+  const int high = std::max({sv.screenToneR, sv.screenToneG, sv.screenToneB, 100});
+  const int strength = std::max(100 - low, high - 100);
+  if (strength) {
+    auto channel = [&](int value) {
+      return u8(std::clamp(128 + (value - 100) * 128 / strength, 0, 255));
+    };
+    C2D_DrawRectSolid(40, 0, .465f, 320, 240,
+        C2D_Color32(channel(sv.screenToneR), channel(sv.screenToneG), channel(sv.screenToneB),
+                    u8(std::min(255, strength * 255 / 100))));
+  }
+  if (sv.screenToneS < 100) {
+    // A neutral veil approximates desaturation on the fixed-function target.
+    const int gray = std::clamp((sv.screenToneR + sv.screenToneG + sv.screenToneB) / 3, 0, 200);
+    C2D_DrawRectSolid(40, 0, .47f, 320, 240, C2D_Color32(gray, gray, gray,
+        u8(std::clamp(100 - sv.screenToneS, 0, 100) * 17 / 10)));
+  }
   if (sv.fade) {
+    const float phase = sv.fade / 255.f;
+    const u32 black = C2D_Color32(0, 0, 0, 255);
     if (sv.fadeType == 8) {
-      for (int y = 0; y < 240; y += 16)
-        C2D_DrawRectSolid(40, y, 0.48f, 320, 16.0f*sv.fade/255, C2D_Color32(0,0,0,255));
+      const float x = std::ceil(160 * phase), y = std::ceil(120 * phase);
+      C2D_DrawRectSolid(40, 0, .48f, 320, y, black);
+      C2D_DrawRectSolid(40, 240 - y, .48f, 320, y, black);
+      C2D_DrawRectSolid(40, y, .48f, x, 240 - y * 2, black);
+      C2D_DrawRectSolid(360 - x, y, .48f, x, 240 - y * 2, black);
+    } else if (sv.fadeType == 18) {
+      const float amplitude = std::sin(phase * 3.14159265f) * 28;
+      for (int y = 0; y < 240; y += 3) {
+        const float wave = amplitude * std::sin(y * .11f + phase * 14);
+        const float end = std::clamp(320 * phase + wave, 0.f, 320.f);
+        C2D_DrawRectSolid(40, y, .48f, end, 3, black);
+      }
     } else {
-      C2D_DrawRectSolid(40,0,0.48f,320,240,C2D_Color32(0,0,0,sv.fade));
-    }
-  } else if (sv.screenToneR != 100 || sv.screenToneG != 100 || sv.screenToneB != 100) {
-    int avg = (sv.screenToneR + sv.screenToneG + sv.screenToneB) / 3;
-    if (avg < 98) {
-      u8 darkA = u8(std::clamp((100 - avg) * 230 / 100, 0, 235));
-      u8 tintR = u8(std::clamp(sv.screenToneR / 4, 0, 48));
-      u8 tintG = u8(std::clamp(sv.screenToneG / 4, 0, 48));
-      u8 tintB = u8(std::clamp(sv.screenToneB / 4, 0, 64));
-      C2D_DrawRectSolid(40.0f, 0.0f, 0.47f, 320.0f, 240.0f,
-                        C2D_Color32(tintR, tintG, tintB, darkA));
-    } else if (avg > 102) {
-      u8 brightA = u8(std::clamp((avg - 100) * 180 / 100, 0, 180));
-      u8 tr = u8(std::clamp(sv.screenToneR * 255 / 200, 128, 255));
-      u8 tg = u8(std::clamp(sv.screenToneG * 255 / 200, 128, 255));
-      u8 tb = u8(std::clamp(sv.screenToneB * 255 / 200, 128, 255));
-      C2D_DrawRectSolid(40.0f, 0.0f, 0.47f, 320.0f, 240.0f, C2D_Color32(tr, tg, tb, brightA));
+      C2D_DrawRectSolid(40, 0, .48f, 320, 240, C2D_Color32(0,0,0,sv.fade));
     }
   }
   if (sv.flashAlpha > 0) {
@@ -1237,6 +1300,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
                       kWingInner);
     C2D_DrawRectangle(360.0f, 0.0f, 0.50f, 40.0f, 240.0f, kWingInner, kWingOuter, kWingInner,
                       kWingOuter);
+    if (!sv.mapExpanded && !sv.annotationWriting) {
     // Subtle antique bronze seam hairlines framing the 320x240 plate
     C2D_DrawRectSolid(39.0f, 0.0f, 0.52f, 1.0f, 240.0f, kWingRule);
     C2D_DrawRectSolid(360.0f, 0.0f, 0.52f, 1.0f, 240.0f, kWingRule);
@@ -1263,7 +1327,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
                              pin, tip, kWingText, z);
             C2D_DrawRectSolid(pin, dir < 0 ? 52 : 144, z, 1, 44, kWingRule);
           }
-          C2D_DrawCircleSolid(pin + lift, 120, z + .002f, 1.5f, kFocus);
+          C2D_DrawCircleSolid(pin, 120, z + .002f, 1.5f, kFocus);
         }
         const float h = 4.f + pulse * .35f;
         C2D_DrawTriangle(x - 2, 120, metal, x, 120 - h, metal, x, 120 + h, metal, z);
@@ -1271,12 +1335,17 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
       }
     }
 
+    }
     // Subtle single-side location tag ONLY during normal Explore (auto-hidden in cutscenes/title/battle)
     std::string wingLbl = !sv.mapName.empty() ? sv.mapName : sv.chapterName;
     // The Chinese header and the Japanese marginal title form a pair.
     if (auto slash = wingLbl.find(" / "); slash != std::string::npos)
       wingLbl.resize(slash);
-    if (sv.mode == ruina::pres::SceneMode::Explore && sv.exploring && !sv.screenFaded && !sv.hasMessage && !wingLbl.empty()) {
+    const bool nameCard = std::any_of(sv.activePictures.begin(), sv.activePictures.end(),
+        [](const auto &pic) {
+          return pic.id == 20 && pic.topTrans < 100 && pic.name.rfind("ダンジョン名・", 0) == 0;
+        });
+    if (!nameCard && sv.mode == ruina::pres::SceneMode::Explore && sv.exploring && !sv.screenFaded && !sv.hasMessage && !wingLbl.empty()) {
       // Quiet vertical column of up to 8 characters on the left wing
       size_t pos = 0;
       float wy = 26.0f;
@@ -1301,6 +1370,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
     bool jp = sv.language == ruina::pres::Language::Ja;
     const char *tool = sv.annotationTool == ruina::pres::PenTool::Line ? (jp ? "自由線" : "自由画线") :
                        sv.annotationTool == ruina::pres::PenTool::Circle ? (jp ? "中心から" : "圆心起笔") :
+                       sv.annotationTool >= ruina::pres::PenTool::Doubt ? ruina::pres::stampLabel(sv.annotationTool) :
                        (jp ? "消しゴム" : "橡皮擦");
     const char *left = sv.annotationWriting ? tool
                                              : (jp ? "移動" : "点按移动");
@@ -1327,13 +1397,16 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
     const float winW = 312.0f;
     const bool dual = sv.language == ruina::pres::Language::Bilingual;
     const bool partnerPage = dual && (sv.mode == ruina::pres::SceneMode::Message ||
-        (sv.mode == ruina::pres::SceneMode::Backlog && !sv.backlogScroll));
+        (sv.mode == ruina::pres::SceneMode::Backlog && !sv.previousBattle && !sv.backlogScroll));
     const bool split = dual && !partnerPage && !sv.messageJaText.empty() &&
                        !sv.messageZhText.empty() && sv.messageJaText != sv.messageZhText;
-    const auto &mainText = partnerPage ? sv.messageJaText : sv.messageVisibleText;
-    const auto &mainSpans = partnerPage ? sv.messageJaSpans : sv.messageSpans;
     const int bodyWidth = sv.activeFace.name.empty() ? 290 : 236;
-    uint8_t px = sv.fontSize;
+    const auto pair = partnerPage && sv.mode == ruina::pres::SceneMode::Message
+        ? font_.pairedPage(sv.messageJaText, sv.messageZhText, bodyWidth, famBody, sv.dialoguePage)
+        : Font3DS::ParallelPage{};
+    const auto &mainText = pair.count > 1 ? pair.ja : partnerPage ? sv.messageJaText : sv.messageVisibleText;
+    const auto &mainSpans = partnerPage ? sv.messageJaSpans : sv.messageSpans;
+    uint8_t px = pair.count > 1 ? 12 : sv.fontSize;
     auto rows = [&](uint8_t size, const std::string &s) {
       return font_.countWrappedLines(bodyWidth, famBody, size, s);
     };
@@ -1346,7 +1419,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
     int zhRows = split ? rows(12, sv.messageZhText) : 0;
     int textH = split ? (jaRows + zhRows) * font_.lineHeight(famBody, 12) + 4 :
                         lines * font_.lineHeight(famBody, px);
-    float winH = std::clamp(float(textH + 19), 78.0f, 232.0f);
+    float winH = std::clamp(float(textH + Layout::dialoguePadding), 78.0f, 232.0f);
     float winY = sv.messagePosition == 0 ? 4.0f :
                  sv.messagePosition == 1 ? std::floor((240 - winH) / 2) : 236 - winH;
 
@@ -1399,8 +1472,8 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
       drawSpansSmart(textX, divY + 3, textW, sv.messageZhSpans, palette20, textCol, shadowCol,
                      famBody, 12, std::min(zhRows, int((winY + winH - divY - 8) / font_.lineHeight(famBody,12))), 0.68f);
     } else {
-      int limit = int((winH - 17) / font_.lineHeight(famBody, px));
-      if (!mainSpans.empty())
+      int limit = int((winH - Layout::dialoguePadding) / font_.lineHeight(famBody, px));
+      if (pair.count == 1 && !mainSpans.empty())
         drawSpansSmart(textX, textY, textW, mainSpans, palette20, textCol, shadowCol, famBody,
                        px, limit, 0.68f);
       else
@@ -1410,7 +1483,7 @@ void Renderer3DS::renderTopEye(C3D_RenderTarget *target, const ruina::pres::Scen
 
     // Animated paging arrow when waiting for player confirm
     if (sv.mode == ruina::pres::SceneMode::Message && sv.messageWaitingKey) {
-      drawPagingArrow(sv.systemSkinName, winX + winW * 0.5f, winY + winH - 11.0f, sv.animationTick, lightBg,
+      drawPagingArrow(sv.systemSkinName, winX + winW * 0.5f, winY + winH - 15.0f, sv.animationTick, lightBg,
                       0.70f);
     }
 
@@ -1442,7 +1515,7 @@ void Renderer3DS::drawIndexRow(const ruina::pres::SceneView &sv,
   const int y = r.y + (down ? 1 : 0);
   if (focus) {
     const int ease = sv.pureMode || down ? 0 : (12 - sv.focusAge) * (12 - sv.focusAge) / 36;
-    const int margin = centered ? 55 - ease : 2 + ease;
+    const int margin = centered ? 51 - ease : 2 + ease;
     const int x = r.x + margin, w = r.w - margin * 2;
     C2D_DrawRectangle(x, y + 1, 0.20f, w, r.h - 3, kAccentSoft, kEdgeShadeClear,
                       kAccentSoft, kEdgeShadeClear);
@@ -1453,7 +1526,7 @@ void Renderer3DS::drawIndexRow(const ruina::pres::SceneView &sv,
                        x + w - 11, cy, kAccent, 0.22f);
     C2D_DrawRectSolid(x, y + r.h - 1, 0.21f, w, 1, kBorderInner);
   } else if (!sv.pureMode) {
-    const int inset = centered ? 40 : 8;
+    const int inset = centered ? 53 : 8;
     C2D_DrawRectSolid(r.x + inset, r.y + r.h - 1, 0.18f, r.w - 2 * inset, 1,
                       C2D_Color32(112, 85, 52, 58));
   }
@@ -1504,7 +1577,7 @@ void Renderer3DS::renderBottomExplore(const ruina::pres::SceneView &sv, uint8_t 
       drawRule(66, 194, 188, 0.20f);
     return;
   }
-  auto title = sv.mapName.empty() ? (jp ? "旅の手帳" : "旅行手册") : sv.mapName;
+  auto title = sv.mapName.empty() ? (jp ? "旅の手帳" : "冒险手册") : sv.mapName;
   if (sv.language == ruina::pres::Language::Bilingual && title.find(" / ") != std::string::npos)
     title = title.substr(title.find(" / ") + 3);
   drawHeaderRibbon(sv, title, true);
@@ -1540,7 +1613,7 @@ void Renderer3DS::renderBottomExplore(const ruina::pres::SceneView &sv, uint8_t 
     if (count == 1) {
       uint8_t size = font_.measureWidth(headingFamily(), 16, p.name) <= 158 ? 16 : 12;
       drawTextSmart(x, 37, 158, kInk, headingFamily(), size,
-                    font_.fitLine(headingFamily(), size, p.name, 158), 1, 0.25f);
+                    p.displayName(font_, headingFamily(), size, 158), 1, 0.25f);
       drawTextRight(303, 40, 92, kInkSoft, body, 12, level, 0.25f);
       drawTextSmart(x, 59, 132, kInkSoft, body, 12, font_.fitLine(body, 12, p.title, 132), 1, 0.25f);
       drawTextRight(303, 59, 94, kAccent, body, 12, state, 0.25f);
@@ -1552,24 +1625,36 @@ void Renderer3DS::renderBottomExplore(const ruina::pres::SceneView &sv, uint8_t 
                      j ? kMpFill : kHpFill, j ? kMpFill : kHpLow, 0.24f);
       }
     } else {
-      int ty = y + (count == 2 ? 3 : (h - 16) / 2);
-      drawTextSmart(x, ty, 130 - x, kInk, body, 12,
-                    font_.fitLine(body, 12, p.name, 130 - x), 1, 0.25f);
-      drawTextRight(166, ty, 34, kInkSoft, 0, 12, level, 0.25f);
-      drawTextRight(235, ty, 65, health == kHpLow ? health : kHpFill, 0, 12, "HP " + hp, 0.25f);
-      drawTextRight(303, ty, 65, kMpFill, 0, 12, "MP " + mp, 0.25f);
+      const int ty = y + (count == 2 ? 3 : (h - 18) / 2);
+      const int nameY = ty - (body == 1 ? 2 : 0);
+      const bool alert = !state.empty() || p.hp <= 0;
+      const int nameW = 115 - x;
+      drawTextSmart(x, nameY, nameW, kInk, body, 12,
+                    p.displayName(font_, body, 12, nameW), 1, 0.25f);
+      drawTextRight(150, ty, 33, kInkSoft, 0, 12, level, 0.25f);
+      drawTextRight(227, ty, 73, health == kHpLow ? health : kHpFill, 0, 12, "HP " + hp, 0.25f);
+      drawTextRight(303, ty, 73, kMpFill, 0, 12, "MP " + mp, 0.25f);
       if (count == 2) {
-        drawTextSmart(x, ty + 18, 108, state.empty() ? kInkSoft : kAccent, body, 12,
-                      state.empty() ? p.title : state, 1, 0.25f);
-        drawMeterBar(177, ty + 25, 58, 3, p.hp, p.maxHp, kHpFill, kHpLow, 0.24f);
-        drawMeterBar(245, ty + 25, 58, 3, p.sp, p.maxSp, kMpFill, kMpFill, 0.24f);
+        const int width = 152 - x;
+        drawTextSmart(x, nameY + 18, width, alert ? kAccent : kInkSoft, body, 12,
+                      font_.fitLine(body, 12, state.empty() ? p.title : state, width), 1, 0.25f);
+      } else if (alert) {
+        C2D_DrawRectSolid(x - 7, y + 2, 0.26f, 5, 6, kAccent);
       }
+      const int barY = count == 2 ? ty + 25 : y + h - 4;
+      const int barH = count == 2 ? 3 : 2;
+      drawMeterBar(156, barY, 71, barH, p.hp, p.maxHp, kHpFill, kHpLow, 0.24f);
+      drawMeterBar(232, barY, 71, barH, p.sp, p.maxSp, kMpFill, kMpFill, 0.24f);
     }
   }
   if (!count)
     drawTextCentered(160, 64, 268, kInkSoft, body, 14, jp ? "仲間なし" : "暂无队员", 0.25f);
 
   auto info = Layout::kInfoBarRect;
+  if (sv.pressed.is(Control::Party, 1) || sv.pressed.is(Control::History)) {
+    const auto hit = sv.pressed.bounds;
+    C2D_DrawRectSolid(hit.x, hit.y, .19f, hit.w, hit.h, kAccentSoft);
+  }
   C2D_DrawRectSolid(info.x, info.y, 0.16f, info.w, info.h, C2D_Color32(141, 89, 61, 23));
   if (!sv.statusBanner.empty()) {
     const int width = sv.pureMode ? 0 : (12 - sv.focusAge) * 11;
@@ -1611,7 +1696,14 @@ void Renderer3DS::renderBottomExplore(const ruina::pres::SceneView &sv, uint8_t 
     }
   }
   drawRule(14, 210, 292, 0.20f);
-  if (!sv.pureMode) {
+  if (sv.canMenu) {
+    const char *shortcuts[] = {jp ? "メニュー" : "主菜单", jp ? "設定" : "设置", jp ? "画廊" : "画廊"};
+    for (int j=0;j<3;++j) {
+      auto zone = Layout::handbookEntryRect(6+j);
+      drawTextCentered(zone.x+48,215,92,sv.pressed.is(Control::Entry,6+j)?kAccent:kInk,
+                       body,12,shortcuts[j],0.26f);
+    }
+  } else if (!sv.pureMode) {
     std::string hint = sv.canInvestigate ? (jp ? "A  調べる" : "A  调查")
                        : (jp ? "十字キー  移動" : "方向键  移动");
     if (sv.shiftEnabled)
@@ -1625,49 +1717,39 @@ void Renderer3DS::renderBottomExplore(const ruina::pres::SceneView &sv, uint8_t 
 
 void Renderer3DS::renderBottomExpandedMap(const ruina::pres::SceneView &sv, uint8_t famBody) {
   drawMapTerrain(sv, 0);
+  drawEventLayer(sv, 0, 0, 0.22f);
+  drawEventLayer(sv, 0, 1, 0.23f);
   drawUpperTiles(sv, 0, 0.24f);
-
-  int minTx = sv.seenBounds.minWx / 16;
-  int minTy = sv.seenBounds.minWy / 16;
-
-  // Visible event sprites (only non-empty charName)
-  for (const auto &es : sv.eventSprites) {
-    if (es.charName.empty())
-      continue;
-    float sx = float(es.x * 16 - sv.seenBounds.minWx + es.offsetX);
-    float sy = float(es.y * 16 - sv.seenBounds.minWy + es.offsetY);
-    if (sx >= -16.0f && sx < 320.0f && sy >= -16.0f && sy < 240.0f) {
-      drawCharSprite(es.charName, es.charIndex, es.dir, markerPattern(sv, es), es.translucent, sx, sy, 1.0f,
-                     0.28f, es.opacity);
-    }
-  }
+  drawEventLayer(sv, 0, 2, 0.28f);
 
   if (lampShade(sv) > 0)
     C2D_DrawRectSolid(0, 0, 0.29f, 320, 240, C2D_Color32(0, 0, 0, u8(255*lampShade(sv))));
   // Classic exploration focus box at player position
   if (sv.playerVisible) {
-    float px = float((int(sv.playerX) - minTx) * 16);
-    float py = float((int(sv.playerY) - minTy) * 16);
-    drawRectFrame(px - 1.0f, py - 1.0f, 18.0f, 18.0f, 1.0f, kAccent, 0.34f);
-    drawRectFrame(px, py, 16.0f, 16.0f, 2.0f, kWhiteWarm, 0.35f);
+    float px = float(int(sv.playerX) * 16 - sv.seenBounds.minWx + sv.playerOffsetX);
+    float py = float(int(sv.playerY) * 16 - sv.seenBounds.minWy + sv.playerOffsetY);
+    if (!sv.playerCharset.empty() && !(sv.playerCharset == "廃都キャラクター" && !sv.playerCharIndex))
+      drawCharSprite(sv.playerCharset, sv.playerCharIndex, uint8_t(sv.playerDir),
+                     uint8_t(sv.playerPattern), false, px, py, 1.f, .34f);
+    else {
+      drawRectFrame(px - 1.0f, py - 1.0f, 18.0f, 18.0f, 1.0f, kAccent, 0.34f);
+      drawRectFrame(px, py, 16.0f, 16.0f, 2.0f, kWhiteWarm, 0.35f);
+    }
   }
 
   // Handwritten user annotations (crimson quill ink strokes)
   // Reserve space for the pen and controls even on a heavily marked page.
-  size_t points = 0, reserved = 0;
+  size_t remainingInk = 2048;
+  size_t remainingStrokes = sv.annotations.size();
+  size_t labelBytes = 96;
   for (const auto &st : sv.annotations) {
-    points += st.points.size();
-    reserved += st.tool == ruina::pres::PenTool::Circle ? 4 : 1;
-  }
-  // Thin dense paths only for display. Reserve segments for every stroke.
-  const size_t extra = reserved < 4096 ? 4096 - reserved : 0;
-  for (const auto &st : sv.annotations) {
+    const size_t allowance = remainingInk / remainingStrokes--;
     u32 inkCol = (st.tool == ruina::pres::PenTool::Circle) ? kFocusDark : kAccent;
     if (st.points.size() < 2)
       continue;
     const size_t segments = st.points.size() - 1;
-    const size_t minimum = st.tool == ruina::pres::PenTool::Circle ? 4 : 1;
-    const size_t count = std::min(segments, minimum + extra * st.points.size() / points);
+    const size_t count = std::min(segments, allowance);
+    remainingInk -= count;
     size_t prev = 0;
     for (size_t j = 1; j <= count; ++j) {
       const size_t i = count == segments ? j : j * segments / count;
@@ -1682,7 +1764,8 @@ void Renderer3DS::renderBottomExpandedMap(const ruina::pres::SceneView &sv, uint
       }
       prev = i;
     }
-    if (!st.label.empty() && !st.points.empty()) {
+    if (!st.label.empty() && st.label.size() <= labelBytes) {
+      labelBytes -= st.label.size();
       float lx = float(st.points.front().wx - sv.seenBounds.minWx);
       float ly = float(st.points.front().wy - sv.seenBounds.minWy) - 14.0f;
       drawTextSmart(lx, std::max(4.0f, ly), 96.0f, inkCol, famBody, 12, st.label, 1, 0.45f,
@@ -1695,6 +1778,12 @@ void Renderer3DS::renderBottomExpandedMap(const ruina::pres::SceneView &sv, uint
 
   // Annotation toolbar & physical key pen crosshair (exact ViewportTransform rects)
   if (sv.annotationWriting) {
+    for (int i = 0; i < 5; ++i) {
+      auto bounds = Layout::stampRect(i);
+      auto tool = ruina::pres::PenTool(i + 3);
+      drawBookButton(bounds.x, bounds.y, bounds.w, bounds.h, ruina::pres::stampLabel(tool),
+                     sv.annotationTool == tool, true, famBody, 14, 0.56f);
+    }
     float kx = float(sv.keyPenCursor.first - sv.seenBounds.minWx);
     float ky = float(sv.keyPenCursor.second - sv.seenBounds.minWy);
     C2D_DrawLine(kx - 6.0f, ky, kAccent, kx + 6.0f, ky, kAccent, 1.5f, 0.52f);
@@ -1707,23 +1796,24 @@ void Renderer3DS::renderBottomExpandedMap(const ruina::pres::SceneView &sv, uint
     const auto &rUndo = ruina::pres::ViewportTransform::kAnnUndoRect;
     const auto &hide = Layout::kAnnHideRect;
     drawBookButton(hide.x, hide.y, hide.w, hide.h,
-                   sv.inkHidden ? pickLang(sv.language, "显示", "表示") : pickLang(sv.language, "隐藏", "隠す"),
+                   sv.inkHidden ? pickLang(sv.language, "显示", "表示", "表/显") : pickLang(sv.language, "隐藏", "隠す", "隠/隐"),
                    sv.inkHidden, true, famBody, 12, 0.56f);
     drawBookButton(float(rLine.x), float(rLine.y), float(rLine.w), float(rLine.h),
-                   pickLang(sv.language, "线", "線"),
+                   pickLang(sv.language, "线", "線", "線/线"),
                    sv.annotationTool == ruina::pres::PenTool::Line, true, famBody, 12, 0.56f);
     drawBookButton(float(rCirc.x), float(rCirc.y), float(rCirc.w), float(rCirc.h),
-                   pickLang(sv.language, "圈", "円"),
+                   pickLang(sv.language, "圈", "円", "円/圈"),
                    sv.annotationTool == ruina::pres::PenTool::Circle, true, famBody, 12, 0.56f);
     drawBookButton(float(rEras.x), float(rEras.y), float(rEras.w), float(rEras.h),
-                   pickLang(sv.language, "擦", "消"),
+                   pickLang(sv.language, "擦", "消", "消/擦"),
                    sv.annotationTool == ruina::pres::PenTool::Eraser, true, famBody, 12, 0.56f);
     drawBookButton(float(rUndo.x), float(rUndo.y), float(rUndo.w), float(rUndo.h),
-                   pickLang(sv.language, "撤销", "戻す"), false, true, famBody, 12, 0.56f);
+                   pickLang(sv.language, "撤销", "戻す", "戻/撤"), false, true, famBody, 12, 0.56f);
   }
 
   if (!sv.annotationWriting && sv.mapTarget.first >= 0) {
-    int x = (sv.mapTarget.first - minTx) * 16, y = (sv.mapTarget.second - minTy) * 16;
+    int x = sv.mapTarget.first * 16 - sv.seenBounds.minWx;
+    int y = sv.mapTarget.second * 16 - sv.seenBounds.minWy;
     drawCornerBrackets(x - 2, y - 2, 20, 20, 6, kAccent, 0.51f);
   }
   auto dr = sv.annotationWriting ? Layout::kDoneButtonRect : sv.penRect;
@@ -1743,16 +1833,25 @@ void Renderer3DS::renderBottomMessage(const ruina::pres::SceneView &sv, uint8_t 
   if (quiet) {
     if (!sv.pureMode)
       C2D_DrawRectSolid(0, 0, 0.12f, 320, 240, C2D_Color32(28, 20, 16, 108));
-    drawTextCentered(77, 166, 124, kInk, body, 12, jp ? "Y  履歴" : "Y  回看", 0.26f);
-    drawTextCentered(222, 166, 134, kInk, body, 12, jp ? "A  次へ" : "A  继续", 0.26f);
+    const auto tag = Layout::kLanguageRect;
+    drawBookButton(tag.x, tag.y, tag.w, tag.h, jp ? "L 日本語" : "L 中文",
+                   sv.pressed.is(Control::Language), true, 0, 12, .26f);
+    drawTextCentered(77, 166, 124, kPaperTop, body, 12, jp ? "Y  履歴" : "Y  回看", 0.26f);
+    drawTextCentered(222, 166, 134, kPaperTop, body, 12, jp ? "A  次へ" : "A  继续", 0.26f);
     return;
   }
   const bool previous = !dual && !sv.previousText.empty() && !sv.pureMode;
-  auto title = dual ? "中文译文" : previous ? (jp ? "前の一節" : "前文") :
+  const auto pair = dual ? font_.pairedPage(sv.messageJaText, sv.messageZhText,
+                                      sv.activeFace.name.empty() ? 290 : 236, body, sv.dialoguePage)
+                         : Font3DS::ParallelPage{};
+  std::string title = dual ? "中文译文" : previous ? (jp ? "前の一節" : "前文") :
                !sv.mapName.empty() ? sv.mapName : jp ? "物語" : "废都物语";
+  if (pair.count > 1)
+    title += "   ← " + std::to_string(pair.index + 1) + "/" + std::to_string(pair.count) + " →";
   drawHeaderRibbon(sv, title, false);
-  auto r = Layout::kAdvance;
+  auto r = sv.pressed.bounds;
   bool down = sv.pressed.is(Control::Advance);
+  const bool nextDown = down && r.y == Layout::kNext.y;
   if (down)
     C2D_DrawRectSolid(r.x, r.y, 0.17f, r.w, r.h, kAccentSoft);
   const auto &excerpt = dual ? sv.messageZhText : sv.previousText;
@@ -1763,7 +1862,9 @@ void Renderer3DS::renderBottomMessage(const ruina::pres::SceneView &sv, uint8_t 
                        font_.lineHeight(body, px) > 96)
       px -= 2;
     int n = int(98 / font_.lineHeight(body, px));
-    if (dual && !sv.messageZhSpans.empty())
+    if (pair.count > 1)
+      drawTextSmart(19, 42, 282, kInk, body, 12, pair.zh, int(98 / font_.lineHeight(body, 12)), 0.26f);
+    else if (dual && !sv.messageZhSpans.empty())
       drawSpansSmart(19, 42, 282, sv.messageZhSpans, kRuinaParchmentPalette,
                      kInk, 0, body, px, n, 0.26f);
     else
@@ -1780,12 +1881,12 @@ void Renderer3DS::renderBottomMessage(const ruina::pres::SceneView &sv, uint8_t 
   drawRule(18, 146, 284, 0.22f);
   bool history = sv.pressed.is(Control::History);
   if (history)
-    C2D_DrawRectSolid(12, 150, 132, 52, 0.20f, kAccentSoft);
+    C2D_DrawRectSolid(12, 150, 0.20f, 132, 52, kAccentSoft);
   drawTextCentered(77, 166 + history, 124, history ? kAccent : kInk, headingFamily(), 14,
                    jp ? "Y   履歴" : "Y   回看", 0.26f);
   auto next = sv.messageWaitingKey ? (jp ? "A   次へ" : "A   继续") :
                                      (jp ? "A   全文表示" : "A   显示全文");
-  drawTextCentered(222, 165 + down, 134, kAccent, headingFamily(), 16, next, 0.26f);
+  drawTextCentered(222, 165 + nextDown, 134, kAccent, headingFamily(), 16, next, 0.26f);
   C2D_DrawRectSolid(145, 159, 0.22f, 1, 33, kBorderInner);
   int sx = 288 + int((sv.animationTick / 24) % 2);
   C2D_DrawTriangle(sx, 171, kAccent, sx, 179, kAccent, sx + 6, 175, kAccent, 0.24f);
@@ -1840,22 +1941,29 @@ void Renderer3DS::renderBottomChoice(const ruina::pres::SceneView &sv, uint8_t b
     auto line = [&](const std::string &text, int y, int px, u32 color) {
       if (font_.measureWidth(body, px, text) > 266)
         px = 12;
-      drawTextSmart(35, y - font_.lineHeight(body, px) / 2, 266, color, body, px, text, 1, 0.26f);
+      drawTextSmart(35, y - font_.lineHeight(body, px) / 2, 266, color, body, px, font_.fitLine(body, px, text, 266), 1, 0.26f);
     };
     if (pair) {
-      line(ch.labelJa, mid - 9, 12, kInkSoft);
-      line(ch.labelZh, mid + 8, 14, ink);
+      const int ja = int(font_.lineHeight(body, 12));
+      const int zh = int(font_.lineHeight(body, 14));
+      const int start = r.y + (r.h - ja - zh) / 2 + down;
+      line(ch.labelJa, start + ja / 2, 12, kInkSoft);
+      line(ch.labelZh, start + ja + zh / 2, 14, ink);
     } else if (font_.measureWidth(body, 12, ch.label) > 266) {
       drawTextSmart(35, mid - font_.lineHeight(body, 12), 266, ink, body, 12, ch.label, 2, 0.26f);
     } else {
       line(ch.label, mid, sv.fontSize, ink);
     }
   }
-  auto guide = faces ? pickLang(sv.language, "←→  选择     A  确认", "←→  選択     A  決定", "←→  選択/选择     A  決定/确认")
-                     : pickLang(sv.language, "↑↓  选择     A  确认", "↑↓  選択     A  決定", "↑↓  選択/选择     A  決定/确认");
+  std::string guide = faces ? "←→   A" : "↑↓   A";
+  guide += pickLang(sv.language, " 确认", " 決定", " 決定/确认");
   if (sv.canCancelChoice)
-    guide += pickLang(sv.language, "     B  取消", "     B  戻る", "     B  戻る/取消");
-  drawTextCentered(160, 213, 292, kInkSoft, body, 12, guide, 0.26f);
+    guide += pickLang(sv.language, "   B 取消", "   B 戻る", "   B 戻る/取消");
+  drawTextCentered(118, 214, 222, kInkSoft, body, 12, guide, 0.26f);
+  const auto history = Layout::kChoiceHistory;
+  drawBookButton(history.x, history.y, history.w, history.h,
+                 pickLang(sv.language, "Y 回看", "Y 履歴", "Y 履歴/回看"),
+                 sv.pressed.is(Control::History), true, body, 12, .28f);
 }
 
 void Renderer3DS::renderBottomSaveLoad(const ruina::pres::SceneView &sv, uint8_t famBody) {
@@ -1903,7 +2011,7 @@ void Renderer3DS::renderBottomSaveLoad(const ruina::pres::SceneView &sv, uint8_t
     uint8_t px = font_.measureWidth(famBody, 14, entry.place) > 134 ? 12 : 14;
     const u32 placeInk = entry.damaged ? kAccent : entry.duration.empty() && !focus ? kInkSoft : ink;
     drawTextSmart(r.x + 9, r.y + 22, 134, placeInk, famBody, px,
-                  entry.place, 1, 0.26f);
+                  font_.fitLine(famBody, px, entry.place, 134), 1, 0.26f);
   }
   drawTextCentered(160, 181, 300, kInk, famBody, 12, menu.detail, 0.26f);
   C2D_DrawRectSolid(12, 199, 0.20f, 296, 1, kBorderInner);
@@ -1939,8 +2047,13 @@ void Renderer3DS::renderBottomMenu(const ruina::pres::SceneView &sv, uint8_t fam
   const bool isSettings = (sv.menu.category == ruina::pres::TabCategory::Settings);
   const int maxVisible = Layout::kMenuRows;
   const int total = int(sv.menu.items.size());
-  const int scroll = Layout::listStart(sv.menu.focusIndex, total, maxVisible);
-  if (!sv.menu.switchHint.empty()) {
+  const int scroll = Layout::listStart(sv.menu.focusIndex, total, maxVisible, sv.menu.scrollAnchor);
+  if (sv.mode == ruina::pres::SceneMode::Shop && sv.menu.awaitingConfirm) {
+    drawTextSmart(16, 34, 164, kAccent, 0, 12, sv.menu.detail, 1, 0.24f);
+  } else if (!sv.menu.switchHint.empty()) {
+    const auto hit = Layout::kMenuSwitch;
+    if (sv.pressed.is(Control::Tab))
+      C2D_DrawRectSolid(hit.x, hit.y, .21f, hit.w, hit.h, kAccentSoft);
     drawTextSmart(16, 34, 164, kAccent, famBody, 12,
                   font_.fitLine(famBody, 12, sv.menu.switchHint, 164), 1, 0.24f);
   } else
@@ -1980,15 +2093,23 @@ void Renderer3DS::renderBottomMenu(const ruina::pres::SceneView &sv, uint8_t fam
   }
   if (confirm) {
     auto ok = Layout::kShopAccept, cancel = Layout::kShopCancel;
-    drawTextCentered(ok.x + ok.w / 2, ok.y + 8 + sv.pressed.is(Control::Accept), ok.w - 6,
-                     kAccent, headingFamily(), 14, sv.menu.confirmPrompt, 0.28f);
-    C2D_DrawRectSolid(160, 202, 0.25f, 1, 22, kBorderInner);
+    for (int i = 0; i < 2; ++i) {
+      const auto r = i ? Layout::kShopPlus : Layout::kShopMinus;
+      const bool down = sv.pressed.is(Control::Tab, i+1);
+      C2D_DrawRectSolid(r.x+1, r.y+4, .24f, r.w-2, 28, down ? kPaperRecessed : kPaperCardBot);
+      drawRectFrame(r.x+1, r.y+4, r.w-2, 28, 1, kBorderInner, .25f);
+      drawTextCentered(r.x + r.w/2, r.y + 8 + down, 30, kAccent, 0, 14, i ? "+" : "-", .28f);
+    }
+    C2D_DrawRectSolid(ok.x+2, ok.y+4, .24f, ok.w-4, 28, kAccent);
+    const int px = font_.measureWidth(0, 14, sv.menu.confirmPrompt) <= ok.w-10 ? 14 : 12;
+    drawTextCentered(ok.x + ok.w / 2, ok.y + (ok.h-font_.lineHeight(0,px))/2 + sv.pressed.is(Control::Accept),
+                     ok.w - 10, kPaperSelectedTop, 0, px, sv.menu.confirmPrompt, 0.28f);
     drawTextCentered(cancel.x + cancel.w / 2, cancel.y + 8 + sv.pressed.is(Control::Back),
-                     cancel.w - 6, kInk, headingFamily(), 14,
+                     cancel.w - 6, kInk, headingFamily(), sv.language == ruina::pres::Language::Bilingual ? 12 : 14,
                      pickLang(sv.language, "B 取消", "B 戻る", "B 戻る/取消"), 0.28f);
   } else if (sv.menu.hasGearStats && sv.statusBanner.empty()) {
     // Fixed columns keep the original value still while comparing two items.
-    static constexpr const char *labels[] = {"ATK", "DEF", "SPI", "AGI"};
+    static constexpr const char *labels[] = {"攻", "防", "魔", "速"};
     C2D_DrawRectSolid(159, 200, .24f, 1, 35, kBorderInner);
     for (int i = 0; i < 4; ++i) {
       const int left = (i & 1) ? 171 : 17, y = 198 + (i / 2) * 19;
@@ -2002,14 +2123,17 @@ void Renderer3DS::renderBottomMenu(const ruina::pres::SceneView &sv, uint8_t fam
         drawTextRight(left + 127, y, 48, tint, 0, 12, value, .28f);
       }
     }
-  } else if (isSettings && (sv.menu.focusIndex == 5 || sv.menu.focusIndex == 3)) {
+  } else if (isSettings && sv.menu.focusIndex >= 0 && sv.menu.focusIndex < int(sv.menu.items.size()) &&
+             (sv.menu.items[sv.menu.focusIndex].id == 5 || sv.menu.items[sv.menu.focusIndex].id == 3)) {
     // Mode help must fit even with the largest text preference.
-    drawTextSmart(16, drY + 3, 288, kInk, famBody, 12, sv.menu.detail, 2, 0.28f);
+    const auto &row = sv.menu.items[sv.menu.focusIndex];
+    drawTextSmart(16, drY + 3, 288, kInk, famBody, 12,
+                  !row.enabled && !row.disabledReason.empty() ? row.disabledReason : sv.menu.detail, 2, 0.28f);
   } else if (isSettings) {
     // Live typography preview using the user's ACTUAL selected fontFamily & fontSize (12/14/16px)!
     drawTextSmart(16.0f, drY + 7.0f, 288.0f, kInk, famBody, sv.fontSize,
                   !sv.menu.detail.empty() ? sv.menu.detail
-                                          : "「废都物语」1234G — 字号与字体即时预览。",
+                                          : "「废都物语」　1234 G",
                   1, 0.28f);
   } else {
     std::string note;
@@ -2032,12 +2156,16 @@ void Renderer3DS::renderBottomMenu(const ruina::pres::SceneView &sv, uint8_t fam
 
 void Renderer3DS::renderBottomBacklog(const ruina::pres::SceneView &sv, uint8_t famBody) {
   const bool jp = sv.language == ruina::pres::Language::Ja;
+  if (sv.pressed.is(Control::History) || sv.pressed.is(Control::Back)) {
+    const auto box = sv.pressed.bounds;
+    C2D_DrawRectSolid(box.x, box.y, .21f, box.w, box.h, kAccentSoft);
+  }
   if (sv.lastBattleAvailable) {
     const auto r = Layout::kLastBattle;
     drawTextCentered(r.x + r.w / 2, 212, r.w, kAccent, famBody, 12,
                      sv.previousBattle ? (jp ? "X  戻る" : "X  返回")
                                        : (jp ? "X  前の戦闘" : "X  上场战报"), 0.26f);
-    drawTextCentered(231, 212, 146, kInkSoft, famBody, 12,
+    drawTextCentered(Layout::kFooterRect.x + Layout::kFooterRect.w / 2, 212, Layout::kFooterRect.w, kInkSoft, famBody, 12,
                      jp ? "B / Y  閉じる" : "B / Y  关闭", 0.26f);
   }
   if (sv.guideOpen) {
@@ -2120,18 +2248,18 @@ void Renderer3DS::renderBottomNameInput(const ruina::pres::SceneView &sv, uint8_
   uint8_t nameSize = nv.pinyin ? 14 : 16;
   if (font_.measureWidth(nameFamily, nameSize, nv.currentName) > 296)
     nameSize = 12;
-  drawTextCentered(160, nv.pinyin ? 30 : 34, 296, kAccent, nameFamily,
+  drawTextCentered(160, nv.pinyin ? Layout::nameTop : 34, 296, kAccent, nameFamily,
                    nameSize, nv.currentName, 0.26f);
   if (nv.pinyin) {
     std::string status = nv.spelling.empty() ? "拼音  lv 吕" : nv.spelling;
     if (nv.spelling != nv.completion)
       status += " → " + nv.completion;
-    drawTextCentered(84, 46, 142, kInkSoft, 0, 12, status, 0.26f);
-    drawTextRight(302, 46, 145, kInkSoft, 0, 12,
+    drawTextCentered(84, Layout::spellingTop, 142, kInkSoft, 0, 12, status, 0.26f);
+    drawTextRight(302, Layout::spellingTop, 145, kInkSoft, 0, 12,
                   "剩余 " + std::to_string(nv.bytesRemaining / 3) + " 字    " +
                       std::to_string(nv.candidatePage + 1) + "/" + std::to_string(nv.candidateCount),
                   0.26f);
-    C2D_DrawRectSolid(15, 120, 0.22f, 290, 1, kPaperRecessed);
+    C2D_DrawRectSolid(15, 125, 0.22f, 290, 1, kPaperRecessed);
   }
   for (int i = 0; i < int(sv.nameInput.gridChars.size()) && i < 50; ++i) {
     auto r = Layout::nameCell(i);
@@ -2161,21 +2289,23 @@ void Renderer3DS::renderBottomCredits(const ruina::pres::SceneView &sv, uint8_t 
   drawHeaderRibbon(sv, pickLang(sv.language, "制作与鸣谢", "クレジット"), false);
   drawBookPanel(14.0f, 40.0f, 292.0f, 166.0f, false, 0.20f);
   drawCornerBrackets(18.0f, 44.0f, 284.0f, 158.0f, 8.0f, kFocusDark, 0.22f);
+  drawTextRight(253, 10, 70, kInkSoft, 0, 12, "v2.0 RC5", 0.26f);
   drawTextCentered(160.0f, 56.0f, 268.0f, kAccent, headingFamily(), 16, "廃都物語  ·  废都物语",
                    0.26f);
-  drawTextCentered(160.0f, 82.0f, 268.0f, kInk, headingFamily(), 12, "Original Game: 枯草章吉 (Ruina v1.21)",
+  drawTextCentered(160.0f, 82.0f, 268.0f, kInk, headingFamily(), 12, "原作  枯草章吉 (Ruina v1.21)",
                    0.26f);
   drawTextCentered(160.0f, 106.0f, 268.0f, kInkSoft, famBody, 12,
-                   pickLang(sv.language, "Nintendo 3DS 原生双屏移植引擎",
-                            "Nintendo 3DS ネイティブ二画面移植"),
+                   pickLang(sv.language, "Nintendo 3DS 版",
+                            "Nintendo 3DS 版", Layout::portCredit),
                    0.26f);
   drawTextCentered(160.0f, 128.0f, 268.0f, kInkSoft, famBody, 12,
-                   "Fonts: Noto Sans SC / Noto Serif SC (SIL OFL 1.1)", 0.26f);
-  drawTextCentered(160.0f, 152.0f, 268.0f, kInkSoft, famBody, 12,
-                   pickLang(sv.language, "支持实时中/日/双语对照与手写地图批注",
-                            "日・中・対訳切替 / 手書き地図メモ対応"),
+                   "Noto Sans SC / Noto Serif SC", 0.26f);
+  drawTextCentered(160, 148, 268, kInkSoft, famBody, 12, "SIL Open Font License 1.1", 0.26f);
+  drawTextCentered(160.0f, 170.0f, 268.0f, kInkSoft, famBody, 12,
+                   pickLang(sv.language, "L 切换语言　　Y 展开地图",
+                            "L 言語切替　　Y 地図を開く", Layout::featureCredit),
                    0.26f);
-  drawTextCentered(160.0f, 214.0f, 296.0f, kInkSoft, famBody, 12,
+  drawTextCentered(160.0f, 214.0f + sv.pressed.is(Control::Back), 296.0f, kInkSoft, famBody, 12,
                    pickLang(sv.language, "按 A 或 B 返回标题", "A / B でタイトルへ戻る"), 0.26f);
 }
 
@@ -2191,7 +2321,7 @@ void Renderer3DS::renderBottomHandbook(C3D_RenderTarget *target, const ruina::pr
     drawBookPanel(14.0f, 22.0f, 292.0f, 196.0f, false, 0.20f);
     drawRectFrame(14.0f, 22.0f, 292.0f, 196.0f, 2.0f, kAccent, 0.24f);
     drawTextCentered(160.0f, 38.0f, 272.0f, kAccent, headingFamily(), 16,
-                     pickLang(sv.language, "发生错误", "エラーが発生しました"), 0.28f);
+                     font_.isReady() ? pickLang(sv.language, "发生错误", "エラーが発生しました") : "ERROR", 0.28f);
     drawTextCentered(160.0f, 68.0f, 272.0f, kInk, 0, 14, sv.errorCode, 0.28f);
     drawTextSmart(26.0f, 102.0f, 268.0f, kInkSoft, famBody, 12, sv.statusBanner, 5, 0.28f);
     drawDiagOverlay(diag);
@@ -2200,6 +2330,7 @@ void Renderer3DS::renderBottomHandbook(C3D_RenderTarget *target, const ruina::pr
 
   if (sv.gameOver) {
     C2D_DrawRectSolid(0, 0, 0.1f, 320, 240, C2D_Color32(0,0,0,255));
+    drawTextCentered(290, 10, 48, kPaperTop, 0, 12, "L", 0.3f);
     drawTextCentered(160, 110, 280, kPaperTop, famBody, 14,
                      pickLang(sv.language, "A  返回标题", "A  タイトルへ"), 0.3f);
     return;
@@ -2212,7 +2343,17 @@ void Renderer3DS::renderBottomHandbook(C3D_RenderTarget *target, const ruina::pr
     return;
   }
 
-  drawParchmentPageBg(sv.pureMode);
+  if (sv.mode == ruina::pres::SceneMode::Battle) {
+    constexpr u32 coal = C2D_Color32(38, 33, 29, 255);
+    C2D_DrawRectSolid(0, 0, .02f, 320, 240, coal);
+    if (!sv.pureMode) {
+      if (auto *leaf = tex_.get("Native", "battle_paper")) {
+        C2D_Image image{const_cast<C3D_Tex *>(&leaf->tex), &leaf->baseSub};
+        C2D_DrawImageAt(image, 0, 0, .03f);
+      }
+    }
+  } else
+    drawParchmentPageBg(sv.pureMode);
   // The handbook stays under the map's lamp while reading, browsing or saving.
   // Battle paintings and title art have their own light, independent of map pictures.
   if (!sv.pureMode && !sv.titleBackdrop && !sv.battle.active) {
@@ -2263,6 +2404,8 @@ void Renderer3DS::renderBottomHandbook(C3D_RenderTarget *target, const ruina::pr
       drawTextCentered(x, 87, 36, ink, famBody, 16, std::to_string(value % 10), 0.25f);
     }
     auto r = Layout::kNumberAccept;
+    if (sv.pressed.is(Control::Accept))
+      ++r.y;
     drawBookButton(r.x, r.y, r.w, r.h, pickLang(sv.language, "A  确定", "A  決定"),
                    true, true, famBody, 14, 0.26f);
     drawTextCentered(160, 211, 286, kInkSoft, famBody, 12,

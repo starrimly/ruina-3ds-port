@@ -71,6 +71,29 @@ bool Font3DS::isKinsokuNoStart(uint32_t cp) {
   case 0x3009: // 〉
   case 0x2026: // …
   case 0x2014: // —
+  case 0x30FC: // ー
+  case 0x3063: // っ
+  case 0x3083: // ゃ
+  case 0x3085: // ゅ
+  case 0x3087: // ょ
+  case 0x3041: // ぁ
+  case 0x3043: // ぃ
+  case 0x3045: // ぅ
+  case 0x3047: // ぇ
+  case 0x3049: // ぉ
+  case 0x30C3: // ッ
+  case 0x30E3: // ャ
+  case 0x30E5: // ュ
+  case 0x30E7: // ョ
+  case 0x30A1: // ァ
+  case 0x30A3: // ィ
+  case 0x30A5: // ゥ
+  case 0x30A7: // ェ
+  case 0x30A9: // ォ
+  case 0x3015: // 〕
+  case 0xFF5D: // ｝
+  case 0xFF3D: // ］
+  case 0xFF5E: // ～
   case 0x30FB: // ・
   case ',':
   case '.':
@@ -121,9 +144,8 @@ void Font3DS::flushRetired(bool forceAll) {
   size_t writeIdx = 0;
   for (size_t i = 0; i < retired_.size(); ++i) {
     RetiredTex &r = retired_[i];
-    // Wait two frame boundaries from the last actual sample so PICA200 command lists have
-    // finished sampling any referenced texture memory before linearFree().
-    if (forceAll || currentFrame_ >= r.retireFrame + 2) {
+    // beginFrame follows a successful synchronized frame begin. Current draws remain pinned.
+    if (forceAll || currentFrame_ > r.retireFrame) {
       if (r.t3x)
         Tex3DS_TextureFree(r.t3x);
       C3D_TexDelete(&r.tex);
@@ -165,7 +187,7 @@ void Font3DS::retirePage(PageTex &pt) {
 }
 
 void Font3DS::evictOldestIfNeeded(size_t incomingBytes) {
-  while (residentBytes_ + incomingBytes > maxBytes_) {
+  while (residentBytes_ + retiredBytes_ + incomingBytes > maxBytes_) {
     int victim = -1;
     uint64_t oldestFrame = UINT64_MAX;
     for (size_t i = 0; i < pages_.size(); ++i) {
@@ -181,16 +203,22 @@ void Font3DS::evictOldestIfNeeded(size_t incomingBytes) {
     if (victim < 0)
       break;
     retirePage(pages_[size_t(victim)]);
+    flushRetired(false);
   }
   flushRetired(false);
 }
 
 void Font3DS::beginFrame(uint64_t frameIndex) {
+  pinnedPages_ = 0;
   currentFrame_ = frameIndex > 0 ? frameIndex : (currentFrame_ + 1);
   flushRetired(false);
 }
 
 void Font3DS::shutdown() {
+  if (overflow_.loaded) C3D_TexDelete(&overflow_.tex);
+  overflow_ = {};
+  cells_.clear();
+  pinnedPages_ = 0;
   for (auto &pt : pages_) {
     if (pt.loaded) {
       if (pt.t3x)
@@ -294,6 +322,8 @@ bool Font3DS::ensurePageLoaded(uint32_t pidx) {
   // Estimate incoming 512x512 A8 page (~256 KiB) and evict stale LRU pages safely.
   constexpr size_t kEstPageBytes = 512u * 512u;
   evictOldestIfNeeded(kEstPageBytes);
+  if (residentBytes() + kEstPageBytes > maxBytes_)
+    return false;
 
   char path[96];
   std::snprintf(path, sizeof(path), "romfs:/font/f%u_s%u_p%u.t3x",
@@ -312,6 +342,13 @@ bool Font3DS::ensurePageLoaded(uint32_t pidx) {
   if (sub0)
     pt.baseSub = *sub0;
   pt.ramBytes = (size_t(pt.tex.width) * size_t(pt.tex.height) * texFormatBpp(pt.tex.fmt)) / 8u;
+  if (residentBytes() + pt.ramBytes > maxBytes_) {
+    Tex3DS_TextureFree(pt.t3x);
+    C3D_TexDelete(&pt.tex);
+    pt.t3x = nullptr;
+    pt.ramBytes = 0;
+    return false;
+  }
   pt.lastUsedFrame = currentFrame_;
   pt.loaded = true;
   residentBytes_ += pt.ramBytes;
@@ -334,6 +371,21 @@ const Font3DS::Glyph *Font3DS::findGlyph(uint8_t fam, uint8_t sizeIdx, uint32_t 
     return &(*it);
   }
   return nullptr;
+}
+
+bool Font3DS::warmHeadingPage(std::string_view text) {
+  // Map headings use the 16 px Mincho tier. Do not displace any live page.
+  constexpr size_t pageBytes = 512u * 512u;
+  if (!isReady() || tiers_.size() < 6 || residentBytes() + pageBytes > budgetBytes())
+    return false;
+  for (size_t i = 0; i < text.size();) {
+    const auto *g = findGlyph(1, 2, nextUtf8(text, i));
+    if (!g) continue;
+    const auto idx = size_t(tiers_[5].pageStart) + g->page;
+    if (idx < pages_.size() && !pages_[idx].loaded)
+      return ensurePageLoaded(idx);
+  }
+  return false;
 }
 
 uint32_t Font3DS::nextUtf8(std::string_view s, size_t &i) {
@@ -465,35 +517,60 @@ bool Font3DS::wrapBefore(float used, float width, float advance, uint8_t fam, ui
   if (edge > width + (isKinsokuNoStart(cp) ? 6.0f : 0.0f))
     return true;
   // Preserve the full visible length of a clipped, single-line label.
-  if (!moreLines || edge + 24.0f <= width || isKinsokuNoStart(cp))
+  if (!moreLines || isKinsokuNoStart(cp))
     return false;
-  size_t i = 0;
+  bool opening = cp == 0x300C || cp == 0x300E || cp == 0x3010 || cp == 0xFF08 ||
+                 cp == 0x300A || cp == 0x3008 || cp == 0x201C || cp == 0x2018 ||
+                 cp == '(' || cp == '[' || cp == 0x3014 || cp == 0xFF5B || cp == 0xFF3B;
+  size_t i = 0, end = 0;
   int color = 0;
-  size_t end = 0;
-  while (colors && tryParseColorEscape(rest, i, color, end))
-    i = end;
-  while (i == rest.size() && count) {
-    rest = next++->text;
-    --count;
-    i = 0;
+  float cluster = advance, limit = width;
+  for (;;) {
+    while (colors && tryParseColorEscape(rest, i, color, end))
+      i = end;
+    if (i >= rest.size()) {
+      if (!count) break;
+      rest = next++->text;
+      --count;
+      i = 0;
+      continue;
+    }
+    const uint32_t following = nextUtf8(rest, i);
+    if (following == '\n' || following == '\r') break;
+    const bool closing = isKinsokuNoStart(following);
+    if (!opening && !closing) break;
+    opening = false;
+    const Glyph *g = findGlyph(fam, size, following);
+    if (!g) g = findGlyph(fam, size, '?');
+    if (!g) break;
+    cluster += float(g->advX64) / 64.0f;
+    limit = width + (closing ? 6.f : 0.f);
+    if (cluster > limit) return false;
   }
-  if (i >= rest.size())
-    return false;
-  const uint32_t following = nextUtf8(rest, i);
-  if (following == '\n' || following == '\r')
-    return false;
-  const bool opening = cp == 0x300C || cp == 0x300E || cp == 0x3010 || cp == 0xFF08 ||
-                       cp == 0x300A || cp == 0x3008 || cp == 0x201C || cp == 0x2018 ||
-                       cp == '(' || cp == '[';
-  const bool closing = isKinsokuNoStart(following);
-  if (!opening && !closing)
-    return false;
-  const Glyph *g = findGlyph(fam, size, following);
-  if (!g)
-    return false;
-  const float pair = advance + float(g->advX64) / 64.0f;
-  const float limit = width + (closing ? 6.0f : 0.0f);
-  return pair <= limit && used + pair > limit;
+  return used + cluster > limit;
+}
+
+Font3DS::ParallelPage Font3DS::pairedPage(const std::string &ja, const std::string &zh,
+                                          int width, uint8_t family, int turn) const {
+  std::vector<size_t> a, b;
+  const int na = countWrappedLines(width, family, 12, ja, 0x7fffffff, false, &a);
+  const int nb = countWrappedLines(282, family, 12, zh, 0x7fffffff, false, &b);
+  const int rows = std::max(1, int(98 / lineHeight(family, 12)));
+  ParallelPage page;
+  page.count = std::max(1, (std::max(na, nb) + rows - 1) / rows);
+  page.index = (turn % page.count + page.count) % page.count;
+  if (page.count > 1) {
+    // Divide both translations proportionally, at complete wrapped lines.
+    auto slice = [&](const std::string &text, const std::vector<size_t> &starts, int lines) {
+      if (!lines) return std::string{};
+      const int first = page.index * lines / page.count;
+      const int last = std::max(first + 1, (page.index + 1) * lines / page.count);
+      return text.substr(starts[first], (last == lines ? text.size() : starts[last]) - starts[first]);
+    };
+    page.ja = slice(ja, a, na);
+    page.zh = slice(zh, b, nb);
+  }
+  return page;
 }
 
 int Font3DS::countWrappedLines(float maxW, uint8_t fam, uint8_t px,
@@ -543,6 +620,79 @@ int Font3DS::countWrappedLines(float maxW, uint8_t fam, uint8_t px,
     penX += adv;
   }
   return lines;
+}
+
+void Font3DS::drawGlyph(const Glyph &g, uint32_t page, float x, float y, float z,
+                        C2D_ImageTint &tint) {
+  constexpr size_t bytes = 512 * 512;
+  auto &source = pages_[page];
+  PageTex *draw = &source;
+  unsigned gx = g.x, gy = g.y;
+  // A directly submitted page stays pinned until the next synchronized frame.
+  // Keep one replaceable source page and one atlas for the remaining glyphs.
+  if (source.loaded && source.lastUsedFrame == currentFrame_) {
+    // Already pinned by another run, shadow or eye.
+  } else if ((pinnedPages_ + 2) * bytes < maxBytes_) {
+    if (!ensurePageLoaded(page)) return;
+    ++pinnedPages_;
+  } else {
+    constexpr unsigned side = 24, cols = 512 / side;
+    if (!overflow_.loaded) {
+      evictOldestIfNeeded(bytes);
+      if (residentBytes() + bytes > maxBytes_ ||
+          !C3D_TexInit(&overflow_.tex, 512, 512, GPU_A8)) return;
+      C3D_TexSetFilter(&overflow_.tex, GPU_NEAREST, GPU_NEAREST);
+      overflow_.loaded = true;
+      residentBytes_ += bytes;
+      ++loadedCount_;
+      cells_.resize(cols * cols);
+    }
+    size_t pos = 0;
+    for (size_t i = 0; i < cells_.size(); ++i) {
+      if (cells_[i].glyph == &g) { pos = i; break; }
+      if (cells_[i].used < cells_[pos].used) pos = i;
+    }
+    auto &cell = cells_[pos];
+    const unsigned left = (pos % cols) * side, top = (pos / cols) * side;
+    if (cell.glyph != &g) {
+      if (cell.used == currentFrame_ || g.w + (gx % 8) > side || g.h + (gy % 8) > side ||
+          !ensurePageLoaded(page)) return;
+      // Only the copy is submitted. The staging page can be reused immediately.
+      source.lastUsedFrame = currentFrame_ - 1;
+      if (source.tex.fmt != GPU_A8 || source.tex.width != 512 || source.tex.height != 512)
+        return;
+      overflow_.baseSub = source.baseSub;
+      // Copy whole 8x8 Morton tiles, preserving within-tile pixel offsets and alpha.
+      auto *src = static_cast<const uint8_t *>(source.tex.data);
+      auto *dst = static_cast<uint8_t *>(overflow_.tex.data);
+      const unsigned rows = (gy % 8 + g.h + 7) / 8;
+      const unsigned rowBytes = (gx % 8 + g.w + 7) / 8 * 64;
+      for (unsigned row = 0; row < rows; ++row) {
+        const unsigned from = (gy / 8 + row) * 4096 + gx / 8 * 64;
+        const unsigned to = (top / 8 + row) * 4096 + left / 8 * 64;
+        std::memcpy(dst + to, src + from, rowBytes);
+        GSPGPU_FlushDataCache(dst + to, rowBytes);
+      }
+      cell.glyph = &g;
+    }
+    cell.used = currentFrame_;
+    draw = &overflow_;
+    gx = left + gx % 8;
+    gy = top + gy % 8;
+  }
+  const auto &base = draw->baseSub;
+  const float du = (base.right - base.left) / 512.0f;
+  const float dv = (base.bottom - base.top) / 512.0f;
+  Tex3DS_SubTexture sub{};
+  sub.width = g.w;
+  sub.height = g.h;
+  sub.left = base.left + du * gx;
+  sub.right = base.left + du * (gx + g.w);
+  sub.top = base.top + dv * gy;
+  sub.bottom = base.top + dv * (gy + g.h);
+  C2D_Image img{&draw->tex, &sub};
+  C2D_DrawImageAt(img, std::floor(x + g.xoff + .5f), std::floor(y + g.yoff + .5f),
+                  z, &tint, 1.0f, 1.0f);
 }
 
 void Font3DS::drawText(float x, float y, float maxW, u32 color, uint8_t fam, uint8_t px,
@@ -602,25 +752,7 @@ void Font3DS::drawText(float x, float y, float maxW, u32 color, uint8_t fam, uin
     }
 
     if (g && g->w > 0 && g->h > 0) {
-      uint32_t pidx = uint32_t(tier.pageStart) + g->page;
-      if (ensurePageLoaded(pidx)) {
-        PageTex &pt = pages_[pidx];
-        float bw = float(pt.baseSub.width > 0 ? pt.baseSub.width : 512);
-        float bh = float(pt.baseSub.height > 0 ? pt.baseSub.height : 512);
-        float du = pt.baseSub.right - pt.baseSub.left;
-        float dv = pt.baseSub.bottom - pt.baseSub.top;
-        Tex3DS_SubTexture sub{};
-        sub.width = g->w;
-        sub.height = g->h;
-        sub.left = pt.baseSub.left + du * (float(g->x) / bw);
-        sub.right = pt.baseSub.left + du * (float(g->x + g->w) / bw);
-        sub.top = pt.baseSub.top + dv * (float(g->y) / bh);
-        sub.bottom = pt.baseSub.top + dv * (float(g->y + g->h) / bh);
-        C2D_Image img{&pt.tex, &sub};
-        float dx = std::floor(penX + float(g->xoff) + 0.5f);
-        float dy = std::floor(penY + float(g->yoff) + 0.5f);
-        C2D_DrawImageAt(img, dx, dy, depth, &tint, 1.0f, 1.0f);
-      }
+      drawGlyph(*g, uint32_t(tier.pageStart) + g->page, penX, penY, depth, tint);
     }
     penX += adv;
   }
@@ -726,25 +858,7 @@ void Font3DS::drawSpans(float x, float y, float maxW, const TextSpan *spans, siz
       }
 
       if (g && g->w > 0 && g->h > 0) {
-        uint32_t pidx = uint32_t(tier.pageStart) + g->page;
-        if (ensurePageLoaded(pidx)) {
-          PageTex &pt = pages_[pidx];
-          float bw = float(pt.baseSub.width > 0 ? pt.baseSub.width : 512);
-          float bh = float(pt.baseSub.height > 0 ? pt.baseSub.height : 512);
-          float du = pt.baseSub.right - pt.baseSub.left;
-          float dv = pt.baseSub.bottom - pt.baseSub.top;
-          Tex3DS_SubTexture sub{};
-          sub.width = g->w;
-          sub.height = g->h;
-          sub.left = pt.baseSub.left + du * (float(g->x) / bw);
-          sub.right = pt.baseSub.left + du * (float(g->x + g->w) / bw);
-          sub.top = pt.baseSub.top + dv * (float(g->y) / bh);
-          sub.bottom = pt.baseSub.top + dv * (float(g->y + g->h) / bh);
-          C2D_Image img{&pt.tex, &sub};
-          float dx = std::floor(penX + float(g->xoff) + 0.5f);
-          float dy = std::floor(penY + float(g->yoff) + 0.5f);
-          C2D_DrawImageAt(img, dx, dy, depth, &tint, 1.0f, 1.0f);
-        }
+        drawGlyph(*g, uint32_t(tier.pageStart) + g->page, penX, penY, depth, tint);
       }
       penX += adv;
     }

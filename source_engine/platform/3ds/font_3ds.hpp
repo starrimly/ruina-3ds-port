@@ -4,6 +4,7 @@
 #include <3ds.h>
 #include <citro2d.h>
 #include <citro3d.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -56,6 +57,16 @@ class Font3DS {
     size_t ramBytes = 0;
   };
 
+  // A8 tiles for uncommon glyphs once only two full pages remain in budget.
+  struct Cell {
+    const Glyph *glyph = nullptr;
+    uint64_t used = 0;
+  };
+  PageTex overflow_{};
+  std::vector<Cell> cells_;
+  size_t pinnedPages_ = 0;
+  void drawGlyph(const Glyph &g, uint32_t page, float x, float y, float z, C2D_ImageTint &tint);
+
   std::vector<SizeTier> tiers_;
   std::vector<Glyph> glyphs_;
   std::vector<PageTex> pages_;
@@ -92,11 +103,16 @@ public:
   void beginFrame(uint64_t frameIndex);
   void shutdown();
 
+  bool warmHeadingPage(std::string_view text);
   bool isReady() const { return !tiers_.empty() && !glyphs_.empty(); }
   size_t residentBytes() const { return residentBytes_ + retiredBytes_; }
   size_t budgetBytes() const { return maxBytes_; }
   size_t loadedPageCount() const { return loadedCount_; }
 
+  int baseline(uint8_t fam, uint8_t px) const {
+    const size_t index = std::min<int>(fam, 1) * 3 + mapSizeIdx(px);
+    return index < tiers_.size() ? tiers_[index].baseline : px;
+  }
   float lineHeight(uint8_t fam, uint8_t px) const;
   // Fit one plain-text label to a pixel budget, retaining complete UTF-8 codepoints.
   std::string fitLine(uint8_t fam, uint8_t px, const std::string &text, float maxWidth) const;
@@ -105,6 +121,13 @@ public:
   int countWrappedLines(float maxW, uint8_t fam, uint8_t px,
                         const std::string &utf8, int maxLines = 16,
                         bool parseColorCodes = false, std::vector<size_t> *starts = nullptr) const;
+
+  struct ParallelPage {
+    std::string ja, zh;
+    int index = 0, count = 1;
+  };
+  ParallelPage pairedPage(const std::string &ja, const std::string &zh, int width,
+                          uint8_t family, int turn) const;
 
   void drawText(float x, float y, float maxW, u32 color, uint8_t fam, uint8_t px,
                 const std::string &utf8, int maxLines = 16, float depth = 0.68f,

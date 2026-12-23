@@ -29,15 +29,19 @@ ctest --test-dir build -R 'presentation|battle|story_.*_natural|save' -j3 --outp
 
 `prepare.py` 将 73 个文件复制到工作目录后调用转换器，核对 932 个文件的输入索引，生成五个与版本相关的 C++ 数据表，再编译事件、数据库、地图和双语文本。原始目录只读。不要提交生成的文件。索引中保存路径、大小、摘要和引用位置。
 
-未改动译文时，`work/bake/ruina.strings` 的 SHA-256 应为 `0fbfa606e5d40ba563a499fb7e02c20a35d4fd532c9550941f51800e49ad3f46`。出现错误时先看首个报错的文件名或译文编号。请保留项目的校验。
+未改动译文时，`work/bake/ruina.strings` 的 SHA-256 应为 `fd5bc53f653ca16ceeb9dc235fd806e163d6aca3485f42f0b785d0abda26d3ab`。出现错误时先看首个报错的文件名或译文编号。请保留项目的校验。
 
 ## 3 · 打包 3DSX
+
+Use a devkitARM image with 3ds-opus installed. Set RUINA_OPUS to the path of your host libopus DLL. The release uses compact audio.
 
 ```powershell
 docker pull devkitpro/devkitarm
 python -B -X utf8 tools/bake_font_bin.py
 python -B -X utf8 tools/bake_textures.py
 python -B -X utf8 tools/bake_audio.py
+python -B -X utf8 tools/compact_music.py
+pwsh -NoProfile -File tools/bake_battle_paper.ps1
 python -B -X utf8 tools/stage_romfs.py
 docker run --rm -v "${PWD}:/repo" -w /repo devkitpro/devkitarm bash scripts/docker_build_3ds.sh
 ```
@@ -52,6 +56,6 @@ The data compiler checks all input hashes, recreates the generated headers and j
 
 ### 校验范围 · Verification scope
 
-v1.0 发布时，使用自备日版和 RTP 重新生成五张源码表、六个数据文件和全部中文记录，与安装版的输入逐字节比对通过。独立的 PC 构建通过上述七项检查。音频转换完成后，可以运行 `ctest --test-dir build -j3 --output-on-failure` 执行完整的 23 项测试。压力报告保存在 `build/gate2_runtime.json`。3DSX 交叉编译复用了本地转换好的字库、纹理与音频。若要单独验证双声道写入和读回，运行 `python -B tests/test_home_stereo.py`。该检查不依赖浮城模型。
+v1.0 发布时，使用自备日版和 RTP 重新生成五张源码表、六个数据文件和全部中文记录，与安装版的输入逐字节比对通过。独立的 PC 构建通过上述七项检查。音频转换完成后，可以运行 `ctest --test-dir build -j3 --output-on-failure` 执行v2.0 的 26 项测试。压力报告保存在 `build/gate2_runtime.json`。3DSX 交叉编译复用了本地转换好的字库、纹理与音频。若要单独验证双声道写入和读回，运行 `python -B tests/test_home_stereo.py`。该检查不依赖浮城模型。
 
 For v1.0 the generated game tables and bilingual data were checked against the packaged inputs. The handheld build reused locally converted fonts, textures and audio. The optional HOME writer expects the original project banner locally, which is excluded from this repository and is unnecessary for 3DSX builds.

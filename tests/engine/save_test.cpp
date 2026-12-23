@@ -6,6 +6,10 @@ using namespace ruina;
 struct FakeDisk : SlotFiles {
   std::string files[6][2];
   int fault = 0;
+  bool clearDamaged(U slot, U side) override {
+    files[slot][side].clear();
+    return true;
+  }
   std::string read(U slot, U side) override { return files[slot][side]; }
   bool replace(U slot, U side, Bytes data) override {
     if (fault == 1)
@@ -33,6 +37,72 @@ void putWord(std::string &bytes, size_t pos, U n) {
 void reseal(std::string &bytes) {
   putWord(bytes, 8, U(bytes.size()));
   putWord(bytes, bytes.size() - 4, crc(Bytes(bytes).substr(0, bytes.size() - 4)));
+}
+
+void testMapEffects(VM &vm, const std::string &original) {
+  auto run = [&](U page, U pc) {
+    vm.stack = {{page, pc}};
+    vm.wait = Wait::Run;
+    vm.tick();
+  };
+  auto roundTrip = [&] {
+    Save::restore(vm, Save::serialize(vm, 0, 1, 0), 0);
+  };
+  const Effect town{11720, "背景・ホルムの町2", {0, 0, 0, 0, 0, 0}};
+  vm.w.settings[11720] = town;
+  vm.w.settings[11070] = {11070, "", {1, 1}};
+  vm.w.eventPos[{31, 18}] = {18, 13};
+  vm.w.eventPos[{23, 4}] = {4, 5};
+  vm.w.tiles[{0, 102}] = 141;
+  vm.w.tiles[{0, 141}] = 102;
+  vm.w.tiles[{0, 97}] = 143;
+  roundTrip();
+  check(vm.w.eventPos.size() == 1 && vm.w.eventPos.count({23, 4}),
+        "saved event positions crossed map instances");
+  check(!vm.w.tiles.count({0, 102}) && vm.w.tiles.at({0, 97}) == 143,
+        "old preview or discovered tile restored incorrectly");
+  check(!vm.w.settings.count(11720) && vm.w.settings.count(11070),
+        "old town panorama leaked into waterfall cave save");
+  vm.enterMapClean(3, 9, 6);
+  check(vm.w.eventPos.empty(), "clean map retained moved NPCs");
+  vm.w.settings[11720] = town;
+  roundTrip();
+  check(vm.w.settings.at(11720).text == town.text, "lost valid town panorama");
+  run(72, 2); // Transfer followed immediately by Change Parallax.
+  check(vm.w.map == 12 && vm.w.settings.at(11720).text == "背景・港2", "port panorama");
+  vm.w.eventPos[{12, 1}] = {10, 19};
+  run(515, 17);
+  check(vm.w.map == 12 && vm.w.y == 20 && vm.w.settings.at(11720).text == "背景・港2" &&
+            vm.w.eventPos.count({12, 1}),
+        "same-map teleport reset panorama");
+  run(493, 280);
+  check(vm.w.eventPos.empty(), "moved NPC persisted across transfer");
+  check(vm.w.map == 3 && !vm.w.settings.count(11720) && vm.w.settings.count(11070),
+        "transfer retained panorama or discarded weather");
+  vm.w.settings[11720] = town;
+  vm.enterMapClean(23, 15, 12);
+  check(!vm.w.settings.count(11720), "clean map retained panorama");
+
+  Save::restore(vm, original, 5);
+  vm.screenToneS = 37;
+  vm.screenToneR = 124;
+  Save::restore(vm, Save::serialize(vm, 5, 1, 0), 5);
+  check(vm.screenToneS == 37 && vm.screenToneR == 124, "tone round trip");
+  Save::restore(vm, original, 5);
+  check(vm.screenToneS == 100, "legacy tone reset");
+  std::vector<uint16_t> initial, shown, upper;
+  check(vm.mapTileLayers(23, initial, upper), "read cave tiles");
+  run(1303, 18); // Distant pillar preview, wait for input, then restore fog.
+  check(vm.wait == Wait::Key && vm.mapTileLayers(23, shown, upper) &&
+            std::count(shown.begin(), shown.end(), 5141) == 45, "pillar preview");
+  run(1303, 20);
+  check(vm.mapTileLayers(23, shown, upper) && shown == initial, "pillar preview left fog open");
+  Save::restore(vm, original, 5);
+  vm.w.tiles[{0, 102}] = 143; // Already discovered before the preview.
+  run(1303, 18);
+  run(1303, 20);
+  check(vm.w.tiles.at({0, 102}) == 143, "preview hid discovered tiles");
+  Save::restore(vm, original, 5);
 }
 
 void testNames(VM &vm, const std::string &plain) {
@@ -85,7 +155,7 @@ void testNames(VM &vm, const std::string &plain) {
   reseal(broken);
   Save::load(slots, vm, 0);
   refused([&] { Save::inspect(vm, broken, 1, 0); });
-  refused([&] { Save::write(slots, vm, 1, 11); });
+
   check(slots.files[1][1] == named, "bad head replaced last usable generation");
   U seconds = 0;
   refused([&] { Save::load(slots, vm, 1, false, &seconds); });
@@ -93,6 +163,8 @@ void testNames(VM &vm, const std::string &plain) {
         "invalid name extension mutated live slot");
   check(Save::load(slots, vm, 1, true, &seconds) == 1 && seconds == 7 &&
             vm.w.names.at(hero) == "旅人甲", "invalid payload recovery");
+  check(Save::write(slots, vm, 1, 11) == 2 && slots.files[1][1] == named &&
+            Save::load(slots, vm, 1) == 2, "repair invalid payload");
   auto duplicate = named;
   putWord(duplicate, duplicate.size() - 12, 2);
   duplicate.insert(duplicate.size() - 4, named.substr(named.size() - 8, 4));
@@ -234,6 +306,11 @@ void testEventWaits(VM &vm, const std::string &original) {
   check(vm.wait == Wait::Run && vm.w.speed == speed - 1, "route speed");
   vm.tick();
   check(vm.wait == Wait::Run && vm.w.route.size() == 1, "dialogue too early");
+  check(vm.show.hero.left == (128 >> (speed-1)), "speed duration");
+  for (int i=1;i<(128 >> (speed-1));++i) {
+    vm.tick();
+    check(vm.wait == Wait::Run && vm.w.route.size() == 1,"early movement release");
+  }
   vm.tick();
   check(vm.wait == Wait::Text && vm.lastPC == 30 && vm.w.speed == speed &&
             vm.w.route.empty(), "dialogue after movement");
@@ -533,6 +610,13 @@ int main() try {
   for (int t = 0; t < 60 && !vm.w.route.empty(); ++t)
     vm.tick();
   check(vm.w.route.empty(), "movement did not finish");
+  // The opening can leave a scripted tint. Exercise it separately before
+  // constructing the deliberately neutral v1/v2/v3 compatibility fixtures.
+  const auto natural = Save::serialize(vm,5,1,0);
+  Save::restore(vm,natural,5);
+  check(natural == Save::serialize(vm,5,1,0),"opening tone");
+  vm.screenToneR = vm.screenToneG = vm.screenToneB = vm.screenToneS = 100;
+  vm.screenToneTotal = vm.screenToneRem = 0;
   for (U slot = 0; slot < 6; slot++) {
     Save::write(disk, vm, slot, 10);
     Save::write(disk, vm, slot, 20);
@@ -541,6 +625,47 @@ int main() try {
           "save round trip");
   }
   auto original = disk.files[5][0];
+  for (int defect = 0; defect < 4; ++defect) {
+    Save::restore(vm, original, 5);
+    auto &actor = vm.w.actors.at(1);
+    if (defect == 0) actor.values[0] = 99;
+    if (defect == 1) actor.values[4] = 0;
+    if (defect == 2) actor.skills.insert(9000);
+    if (defect == 3) actor.states.insert(9000);
+    auto invalid = Save::serialize(vm, 5, 2, 20);
+    refused([&] { Save::restore(vm, invalid, 5); });
+  }
+  for (auto trap : {Frame{2160, 71}, Frame{2579, 30}, Frame{3059, 28}, Frame{83, 12}}) {
+    Save::restore(vm, original, 5);
+    vm.w.party = {2};
+    vm.w.actors.at(2).values[2] = 1;
+    vm.w.vars[93] = 500;
+    vm.stack = {trap};
+    vm.wait = Wait::Run;
+    vm.tick();
+    check(vm.show.gameOver && vm.wait == Wait::Title && vm.stack.empty(),
+          "fatal map event did not stop interpreter");
+    refused([&] { Save::write(disk, vm, 0, 1); });
+    auto x = vm.w.x;
+    Input move{};
+    move.token = vm.token;
+    move.dir = 1;
+    vm.tick(move);
+    check(vm.wait == Wait::Title && vm.w.x == x, "movement after trap");
+  }
+  Save::restore(vm, original, 5);
+  for (auto pair : {Frame{2741, 289}, Frame{3960, 200}}) {
+    vm.w.party = {8};
+    vm.w.vars[81] = 8;
+    vm.w.actors.at(8).values[2] = 1;
+    vm.stack = {pair};
+    vm.wait = Wait::Run;
+    vm.tick();
+    check(!vm.show.gameOver && vm.w.actors.at(8).values[2] > 0,
+          "paired immediate revival interrupted");
+    Save::restore(vm, original, 5);
+  }
+  testMapEffects(vm, original);
   testNames(vm, original);
   testScriptSave(vm, pages, id);
   testEventWaits(vm, original);
@@ -564,6 +689,18 @@ int main() try {
   disk.files[4][0][65] ^= 1;
   refused([&] { Save::load(disk, vm, 4); });
   check(Save::load(disk, vm, 4, true) == 1, "older generation");
+  const auto safe = disk.files[4][1];
+  disk.fault = 0;
+  check(Save::write(disk, vm, 4, 33) == 2 && disk.files[4][1] == safe &&
+            Save::load(disk, vm, 4) == 2, "repair damaged even side");
+  disk.files[4][1] = "bad";
+  const auto even = disk.files[4][0];
+  check(Save::write(disk, vm, 4, 34) == 3 && disk.files[4][0] == even,
+        "repair damaged odd side");
+  disk.files[4][0] = disk.files[4][1] = "broken";
+  refused([&] { Save::write(disk, vm, 4, 35); });
+  check(Save::write(disk, vm, 4, 35, true) == 1 && disk.files[4][0].empty() &&
+            Save::load(disk, vm, 4) == 1, "confirmed rebuild");
   std::cout << "six slots, corruption, short write, capacity failure, recovery "
                "passed\n";
 } catch (const std::exception &e) {

@@ -20,6 +20,45 @@ std::string biText(Language lang, const char *zh, const char *ja) {
   return zh;
 }
 
+void relabelNotice(std::string &s, Language before, Language after) {
+  if (s.empty()) return;
+  static constexpr const char *messages[][2] = {
+      {"不可出售","売却不可"},
+      {"金币上限","所持金上限"},
+      {"已读档，批注校验异常: ","読込完了、メモ異常: "},
+      {"持有上限","所持数上限"},
+      {"所持金不足","所持金が足りない"},
+      {"交易失败","取引失敗"},
+      {"购买完成","購入しました"},
+      {"出售完成","売却しました"},
+      {"暂无存档记录","セーブデータがありません"},
+      {"上屏 400x240 2D","上画面 400x240 2D"},
+      {"已保存至槽位 ","保存完了 "},
+      {"保存失败，请检查 SD 卡","保存失敗 SD を確認"},
+      {"已读档，批注读取失败","読込完了、メモ読込失敗"},
+      {"已读取槽位 ","読込完了 "},
+      {"读取失败，请检查存档","読込失敗 データを確認"},
+      {"此时无法使用","今は使えません"},
+      {"此处无法使用","ここでは使えません"},
+      {"MP 不足","MP が足りない"},
+      {"装备固定","装備固定"},
+      {"当前地点禁止存档","ここではセーブできません"},
+      {"主档已保存，批注写入失败","本編保存済、メモ書込失敗"},
+      {"已快速保存","クイックセーブ完了"},
+      {"已读取快速存档","クイックロード完了"},
+      {"设置保存失败","設定保存失敗"},
+      {"声音不可用 SELECT+X 重试","音声なし SELECT+X 再試行"},
+      {"存档校验失败","データ異常"},
+  };
+  for (auto &msg : messages) {
+    auto prefix = biText(before,msg[0],msg[1]);
+    if (s.compare(0,prefix.size(),prefix)==0) {
+      s.replace(0,prefix.size(),biText(after,msg[0],msg[1]));
+      return;
+    }
+  }
+}
+
 // 5 rows x 10 cols = 50 cells per page (last 2 cells are DEL and OK).
 bool lampSpell(const VM &vm) {
   return vm.nameInputActor() == 28 && vm.w.map == 35;
@@ -92,12 +131,13 @@ void popLastUtf8Codepoint(std::string &s) {
 } // namespace
 
 PresentationApp::PresentationApp(Bytes bootBin, Bytes pagesBin, Bytes identityBin,
-                                 Bytes stringsBin, U seed, HardwareCaps caps)
+                                 std::string stringsBin, U seed, HardwareCaps caps)
     : bootBin_(bootBin), pagesBin_(pagesBin), identBin_(identityBin),
       initialSeed_(seed), vm_(bootBin, pagesBin, identityBin, seed),
       caps_(std::move(caps)) {
   if (!stringsBin.empty())
-    strings_.load(stringsBin, identityBin);
+    strings_.loadOwned(std::move(stringsBin), identityBin);
+  menu_.setStereoAvailable(caps_.supportsStereo3D);
   if (!caps_.supportsStereo3D)
     prefs_.stereoTier = StereoTier::Off;
   vm_.language = static_cast<U>(prefs_.language);
@@ -109,6 +149,15 @@ PresentationApp::PresentationApp(Bytes bootBin, Bytes pagesBin, Bytes identityBi
 void PresentationApp::setStorage(SlotFiles *slots, AnnotationFiles *annFiles) {
   slots_ = slots;
   annFiles_ = annFiles;
+  if (annFiles_) {
+    try {
+      const auto gallery = annFiles_->readGallery();
+      if (!gallery.empty() && !menu_.mergeGallery(gallery))
+        displayNotice("GALLERY_CRC");
+    } catch (...) {
+      displayNotice("GALLERY_READ");
+    }
+  }
   menu_.refreshSlotSummaries(slots_, vm_);
   rebuildView(0.0f);
 }
@@ -136,7 +185,6 @@ void PresentationApp::startNewGame() {
   lastMsgToken_ = 0;
   lastRawText_.clear();
   readLog_.clear();
-  menu_.clearScenery();
   annotations_.clear();
   menu_.close(vm_, sessionGen_);
   menu_.tabMemory().clear();
@@ -148,6 +196,13 @@ void PresentationApp::startNewGame() {
   errorCode_.clear();
   statusBanner_.clear();
   syncMessageWithVm();
+}
+
+void PresentationApp::notifyLifecycleResume() {
+  router_.notifyResume();
+  reportTouch_ = reportCancelled_ = false;
+  annotations_.liftPen();
+  stereo_.reset();
 }
 
 void PresentationApp::setSuspended(bool on) {
@@ -191,7 +246,7 @@ std::string PresentationApp::formatBattleLogEvent(const BattleLogEvent &ev) cons
     std::string nm = evis.name.empty()
                          ? ("Enemy " + std::to_string(eid))
                          : strings_.resolveLabel(evis.name, prefs_.language);
-    return fidx >= 0 ? (nm + "#" + std::to_string(fidx + 1)) : nm;
+    return fidx >= 0 && vm_.fight.foes.size() > 1 ? (std::to_string(fidx + 1) + " " + nm) : nm;
   };
   auto skName = [&](int sid) -> std::string {
     std::string r = vm_.skillName(sid);
@@ -221,6 +276,10 @@ std::string PresentationApp::formatBattleLogEvent(const BattleLogEvent &ev) cons
       conditions += (change > 0 ? " +" : " -") + strings_.resolveLabel(state, prefs_.language);
   }
   switch (ev.kind) {
+  case BattleLogEvent::Kind::StateDamage:
+    return (ev.actorId ? actorName(ev.actorId) : foeName(ev.enemyId, ev.foeIndex)) +
+           " [" + strings_.resolveLabel(vm_.stateName(ev.skillOrItemId), prefs_.language) + "]" +
+           loss(ev.extra == 2);
   case BattleLogEvent::Kind::ActorFriendlyFire:
     return actorName(ev.actorId) + " → " + actorName(ev.extra) + loss() +
            (ev.defeated ? biText(prefs_.language, " 倒下!", " 戦闘不能!") : "");
@@ -273,7 +332,8 @@ std::string PresentationApp::formatBattleLogEvent(const BattleLogEvent &ev) cons
   case BattleLogEvent::Kind::EscapeFail:
     return biText(prefs_.language, "撤退失败！", "逃げられなかった！");
   case BattleLogEvent::Kind::Victory:
-    return biText(prefs_.language, "战斗胜利！EXP+", "勝利！EXP+") +
+    return biText(prefs_.language, "战斗胜利！", "勝利！") +
+           (prefs_.language == Language::Zh ? " 经验+" : prefs_.language == Language::Ja ? " EXP+" : " EXP/经验+") +
            std::to_string(ev.value) + " +" + std::to_string(ev.extra) + "G";
   case BattleLogEvent::Kind::Defeat:
     return biText(prefs_.language, "全军覆没……", "全滅した……");
@@ -457,6 +517,14 @@ void PresentationApp::handleShopIntent(const Intent &intent) {
     return;
   }
   if (intent.kind == IntentKind::MenuNavigate) {
+    if (shopAwaitConfirm_ && shopFocus_ >= 0 && shopFocus_ < int(list.size()) && intent.dir >= 0) {
+      const int id = list[shopFocus_], price = vm_.itemPrice(id);
+      int limit = shopTab_ ? MenuController::saleLimit(vm_, id) : 99 - vm_.w.items[id];
+      if (!shopTab_ && price > 0) limit = std::min(limit, int(vm_.w.gold / price));
+      const int delta[] = {-10,-1,1,10};
+      shopQuantity_ = std::clamp(shopQuantity_ + delta[intent.dir%4],1,std::max(1,limit));
+      return;
+    }
     shopAwaitConfirm_ = false;
     if (intent.value >= 0 && intent.value < int(list.size())) {
       shopFocus_ = intent.value;
@@ -486,6 +554,11 @@ void PresentationApp::handleShopIntent(const Intent &intent) {
       statusBanner_ = biText(prefs_.language, "不可出售", "売却不可");
       return;
     }
+    if (shopTab_ && MenuController::saleLimit(vm_, itemId) < (shopAwaitConfirm_ ? shopQuantity_ : 1)) {
+      shopAwaitConfirm_ = false;
+      statusBanner_ = biText(prefs_.language, "金币上限", "所持金上限");
+      return;
+    }
     if (shopTab_ == 0 && vm_.w.items[itemId] >= 99) {
       statusBanner_ = biText(prefs_.language, "持有上限", "所持数上限");
       shopAwaitConfirm_ = false;
@@ -496,6 +569,7 @@ void PresentationApp::handleShopIntent(const Intent &intent) {
       return;
     }
     if (!shopAwaitConfirm_ || intent.value >= 0) {
+      shopQuantity_ = 1;
       shopAwaitConfirm_ = true;
       return;
     }
@@ -504,7 +578,7 @@ void PresentationApp::handleShopIntent(const Intent &intent) {
     vmIn.token = vm_.token;
     vmIn.choice = shopTab_; // 0=Buy, 1=Sell
     vmIn.target = itemId;
-    vmIn.number = 1;
+    vmIn.number = shopQuantity_;
     const int before = vm_.w.items[itemId];
     tickVm(vmIn);
     if (before == vm_.w.items[itemId]) {
@@ -527,10 +601,7 @@ void PresentationApp::handleTitleIntent(const Intent &intent) {
   }
   if (intent.kind == IntentKind::MenuNavigate) {
     if (intent.dir == 0 || intent.dir == 3) {
-      const bool hasSave = menu_.newestSaveSlot() >= 0;
-      do {
-        titleFocus_ = (titleFocus_ + (intent.dir == 0 ? 1 : 5)) % 6;
-      } while ((!hasSave && titleFocus_ == 1) || (!menu_.hasArchive() && titleFocus_ == 2));
+      titleFocus_ = (titleFocus_ + (intent.dir == 0 ? 1 : 5)) % 6;
     }
     return;
   }
@@ -642,6 +713,7 @@ void PresentationApp::syncMessageWithVm() {
     if (!activeMessage_ || lastMsgToken_ != vm_.token ||
         lastRawText_ != vm_.text) {
       // Speaker comes strictly from text/context, NEVER from vm_.w.faces asset filenames!
+      dialoguePage_ = 0;
       activeMessage_ = std::make_unique<MessageInstance>(
           nextMsgId_++, vm_.token, sessionGen_, vm_, vm_.text, strings_,
           prefs_.language, "");
@@ -797,9 +869,12 @@ void PresentationApp::rebuildView(float slider3d) {
         ev.screenX = troopLayout[i].x;
         ev.screenY = troopLayout[i].y;
       }
-      ev.label = "#" + std::to_string(i + 1) + " " +
+      ev.label =
                  (evis.name.empty() ? ("Enemy " + std::to_string(f.enemy))
                                     : strings_.resolveLabel(evis.name, prefs_.language));
+      // Retain stable formation numbers across deaths, but omit a redundant 1 in duels.
+      if (vm_.fight.foes.size() > 1)
+        ev.label = std::to_string(i + 1) + " " + ev.label;
       ev.hp = f.hp;
       ev.maxHp = f.maxHp;
       ev.present = f.present();
@@ -820,6 +895,14 @@ void PresentationApp::rebuildView(float slider3d) {
   } else if (mode == SceneMode::Shop) {
     mv = MenuController::buildShopView(vm_, strings_, prefs_, shopTab_,
                                        shopFocus_, shopAwaitConfirm_);
+    if (shopAwaitConfirm_ && shopFocus_ < int(mv.items.size())) {
+      int unit = vm_.itemPrice(mv.items[shopFocus_].id) / (shopTab_ ? 2 : 1);
+      const int total = unit * shopQuantity_;
+      mv.confirmPrompt = "A  ×" + std::to_string(shopQuantity_) + (shopTab_ ? "  +" : "  -") +
+                         std::to_string(total) + " G";
+      mv.detail = std::to_string(vm_.w.gold) + " → " +
+                  std::to_string(vm_.w.gold + (shopTab_ ? total : -total)) + " G";
+    }
   }
 
   if ((mode == SceneMode::SaveLoad || mode == SceneMode::Title ||
@@ -838,8 +921,14 @@ void PresentationApp::rebuildView(float slider3d) {
                                bv, mv, nv, readLog_, backlogScroll_,
                                annotations_, mapExpanded_, statusBanner_,
                                errorCode_);
-  if (!titleActive_ && !menu_.isOpen())
-    menu_.rememberScenery(cachedView_);
+  if (!titleActive_ && !menu_.isOpen() && menu_.rememberScenery(cachedView_) && annFiles_) {
+    try {
+      if (!annFiles_->writeGallery(menu_.galleryData()))
+        displayNotice("GALLERY_WRITE");
+    } catch (...) {
+      displayNotice("GALLERY_WRITE");
+    }
+  }
   cachedView_.focusAge = focusAge;
   // Keep animation time separate from recorded play time and the VM.
   cachedView_.bindingTick = bindingTick_++;
@@ -852,6 +941,7 @@ void PresentationApp::rebuildView(float slider3d) {
     if (arrivalTicks_ > 0) cachedView_.arrivalTicks = arrivalTicks_--;
   }
   if (menu_.isOpen() && appliedTicks_ > 0) cachedView_.appliedTicks = appliedTicks_--;
+  cachedView_.dialoguePage = dialoguePage_;
   cachedView_.backlogPage = backlogPage_;
   cachedView_.pressed = router_.pressed();
   cachedView_.animationTick = U(playTicks_);
@@ -860,7 +950,7 @@ void PresentationApp::rebuildView(float slider3d) {
   cachedView_.numberDigits = vm_.numberDigits();
   if (mapExpanded_)
     cachedView_.mapTarget = router_.mapTarget();
-  if (annotations_.isWritingMode() && router_.drawingStroke()) {
+  if (!suppressEraser_ && annotations_.isWritingMode() && router_.drawingStroke()) {
     AnnotationStroke preview;
     preview.tool = annotations_.tool();
     const auto &path = router_.strokePreview();
@@ -884,6 +974,14 @@ void PresentationApp::rebuildView(float slider3d) {
     cachedView_.mapName.clear();
     cachedView_.bgmName = vm_.systemVisualInfo().titleMusic;
   }
+  deliverAudio();
+}
+
+void PresentationApp::deliverAudio() {
+  cachedView_.bgmBattleLayer = vm_.fight.active || vm_.show.victory;
+  cachedView_.bgmRemember = rememberMusic_;
+  cachedView_.bgmRecall = recallMusic_;
+  rememberMusic_ = recallMusic_ = false;
   cachedView_.bgmFadeOutMs = pendingFadeOutMs_;
   cachedView_.bgmPlayEvent = pendingBgmPlay_;
   pendingFadeOutMs_ = -1;
@@ -935,7 +1033,9 @@ void PresentationApp::tickVm(Input input) {
     router_.resetBattleSelection();
   }
   for (const auto &eff : vm_.effects) {
+    if (eff.op == 11530) rememberMusic_ = true;
     if (eff.op == 11510 || eff.op == 11540) {
+      recallMusic_ = eff.op == 11540;
       pendingBgmPlay_ = true;
       pendingFadeOutMs_ = -1;
     } else if (eff.op == 11520 && !eff.args.empty()) {
@@ -981,6 +1081,7 @@ void PresentationApp::populateBattleHistory() {
 }
 
 void PresentationApp::resetBattlePlayback() {
+  skipX_ = -1;
   playbackHistory_ = reportTouch_ = false;
   battleQueue_.clear();
   battleSounds_.clear();
@@ -989,6 +1090,7 @@ void PresentationApp::resetBattlePlayback() {
 
 void PresentationApp::actionSound(const BattleLogEvent &e) {
   using Kind = BattleLogEvent::Kind;
+  if (e.kind == Kind::EnemyAttack) systemSound(6);
   if (e.kind == Kind::EscapeSuccess) systemSound(5);
   else if (e.kind == Kind::ActorItem) systemSound(11);
   if (e.missed) systemSound(9);
@@ -1018,6 +1120,15 @@ void PresentationApp::describeBattleAction() {
   auto &p = b.playback;
   collectBattleReports(b);
   p.line = b.recentReports.back();
+  if (e.kind == Kind::Victory) {
+    const auto music = resultMusic(vm_,false);
+    cachedView_.bgmName = music.text == "(OFF)" ? "" : music.text;
+    cachedView_.bgmFadeMs = music.args[0];
+    cachedView_.bgmVolume = music.args[1];
+    cachedView_.bgmTempo = music.args[2];
+    cachedView_.bgmBalance = music.args[3];
+    cachedView_.bgmBattleLayer = cachedView_.bgmPlayEvent = true;
+  }
   p.terminal = e.kind == Kind::Victory || e.kind == Kind::Defeat || e.kind == Kind::EscapeSuccess;
   p.duration = p.terminal ? 58 : e.defeated || !e.changes.empty() ? 34 : 25;
   // Let a critical strike settle before the following action. Leave the
@@ -1045,7 +1156,7 @@ void PresentationApp::describeBattleAction() {
   p.attacker = enemy ? e.foeIndex : -1;
   p.target = enemy ? e.healedFoe : e.foeIndex;
   p.partyTarget = enemy ? e.actorId : e.kind == Kind::ActorFriendlyFire ? e.extra : e.allyTarget;
-  bool heal = e.healedFoe >= 0 || e.allyTarget != 0;
+  bool heal = e.kind != Kind::StateDamage && (e.healedFoe >= 0 || e.allyTarget != 0);
   p.tone = heal || e.kind == Kind::Victory ? ReportTone::Recovery :
            (p.partyTarget && !e.missed) || e.kind == Kind::Defeat ? ReportTone::Harm :
            ReportTone::Neutral;
@@ -1099,7 +1210,7 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
   auto &p = b.playback;
   view.seCues.clear();
   view.bgmFadeOutMs = -1;
-  view.bgmPlayEvent = false;
+  view.bgmRemember = view.bgmRecall = view.bgmPlayEvent = false;
   view.pressed = {};
   view.mode = SceneMode::Battle;
   view.hasMessage = false;
@@ -1112,6 +1223,16 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
   // the pen strays, or carry the release into the next screen.
   const auto history = ViewportTransform::kBattleBack;
   bool openReport = false;
+  if (frame.pressed || !p.active || playbackHistory_ || frame.touchPhase == TouchPhase::None)
+    skipX_ = -1;
+  else if (frame.touchPhase == TouchPhase::Down) {
+    skipX_ = history.contains(frame.tx, frame.ty) ? -1 : frame.tx;
+    skipY_ = frame.ty;
+  } else if (frame.tx >= 0 && (std::abs(frame.tx - skipX_) > 8 || std::abs(frame.ty - skipY_) > 8))
+    skipX_ = -1;
+  const bool tapSkip = skipX_ >= 0 && frame.touchPhase == TouchPhase::Up;
+  if (frame.touchPhase == TouchPhase::Up)
+    skipX_ = -1;
   if (frame.pressed || !p.active || playbackHistory_) reportTouch_ = false;
   else if (frame.touchPhase == TouchPhase::Down) {
     reportTouch_ = history.contains(frame.tx, frame.ty);
@@ -1132,7 +1253,8 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
   }
   if (p.active && playbackHistory_) {
     const auto intent = router_.route(frame, vm_, SceneMode::Backlog, sessionGen_,
-                                      false, false, annotations_.tool(), true);
+                                      false, false, annotations_.tool(), true, nullptr, nullptr, &view);
+    view.pressed = router_.pressed();
     if (intent.kind == IntentKind::BacklogClose ||
         (intent.kind == IntentKind::ToggleReport && intent.confirm)) {
       playbackHistory_ = false;
@@ -1173,6 +1295,14 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
       if (it != vm_.w.names.end() && !vm_.playerRenamedActors.count(member.actorId))
         member.name = strings_.resolveLabel(it->second, prefs_.language);
     }
+    for (auto &enemy : b.enemies) {
+      const auto visual = vm_.enemyVisualInfo(enemy.enemyId);
+      if (!visual.name.empty()) {
+        enemy.label = strings_.resolveLabel(visual.name, prefs_.language);
+        if (b.enemies.size() > 1)
+          enemy.label = std::to_string(enemy.index + 1) + " " + enemy.label;
+      }
+    }
     // Language changes only relabel the current action. Keep its timing,
     // artwork and hit feedback intact even during a group spell.
     collectBattleReports(b);
@@ -1182,8 +1312,8 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
       p.number = biText(prefs_.language, "未命中", "ミス");
     return;
   }
-  const bool skip = (frame.pressed & btn::kA) || frame.touchPhase == TouchPhase::Down;
-  const bool fast = (frame.held & (btn::kA | btn::kR)) || frame.touchPhase == TouchPhase::Hold;
+  const bool skip = (frame.pressed & btn::kA) || tapSkip;
+  const bool fast = (frame.held & (btn::kA | btn::kR)) != 0;
   if (p.active && p.hold > 0 && !fast && !skip) {
     --p.hold;
     mixBattleSound(view.seCues);
@@ -1283,7 +1413,7 @@ void PresentationApp::advanceBattlePlayback(const InputFrame &frame) {
   mixBattleSound(view.seCues);
 }
 
-const SceneView &PresentationApp::step(const InputFrame &frame) {
+const SceneView &PresentationApp::step(const InputFrame &frame, bool present) {
   if (isPausedByLifecycle()) {
     vm_.setOverlayPaused(true);
     if (battleQueue_.empty())
@@ -1299,7 +1429,12 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   }
 
   if (vm_.show.gameOver && vm_.wait == Wait::Title) {
-    if (frame.pressed & (btn::kA | btn::kB | btn::kStart)) {
+    const auto action = router_.route(frame, vm_, SceneMode::Title, sessionGen_,
+                                      false, false, annotations_.tool(), true);
+    if (action.kind == IntentKind::CycleLanguage) {
+      prefs_.language = cycleLanguage(prefs_.language);
+      vm_.language = static_cast<U>(prefs_.language);
+    } else if (frame.pressed & (btn::kA | btn::kB | btn::kStart)) {
       vm_.show.gameOver = false;
       pendingBgmPlay_ = true;
     }
@@ -1332,7 +1467,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   const auto ticksAtStart = vm_.ticks;
   bool advancedPage = false;
   // Advance typewriter reveal for active message respecting \S[n], \., \|, \!, \>.
-  if (!(frame.pressed & btn::kL) && activeMessage_ && vm_.wait == Wait::Text && !titleActive_ &&
+  if (!(frame.pressed & btn::kL) && !router_.languageRelease(frame) && activeMessage_ && vm_.wait == Wait::Text && !titleActive_ &&
       !backlogOpen_ && !menu_.isOpen()) {
     bool rHeld = (frame.held & btn::kR) != 0;
     size_t stepChars = 2;
@@ -1365,17 +1500,21 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   std::vector<WorldPoint> finishedStroke;
   bool revealed = !activeMessage_ || activeMessage_->isFullyRevealed();
   SceneMode modeNow = currentMode();
+  if (modeNow == SceneMode::Message && prefs_.language == Language::Bilingual &&
+      !(frame.pressed & btn::kL) && (frame.pressed & (btn::kLeft | btn::kRight)))
+    dialoguePage_ = std::clamp(dialoguePage_ + ((frame.pressed & btn::kRight) ? 1 : -1),
+                               -1000000, 1000000);
   // A pressed on the closing frame belongs to the old page.
   Intent intent = router_.route(advancedPage ? InputFrame{} : frame, vm_, modeNow, sessionGen_, mapExpanded_,
                                 annotations_.isWritingMode(),
-                                annotations_.tool(), revealed, &finishedStroke, &cachedView_.menu);
+                                annotations_.tool(), revealed, &finishedStroke, &cachedView_.menu, &cachedView_);
 
-  // Swallow the entire first eraser gesture when ink was invisible.
-  if ((frame.touchPhase == TouchPhase::None && !(frame.held & btn::kA)) ||
-      frame.touchPhase == TouchPhase::Up)
+  // Swallow the entire gesture that first reveals hidden ink.
+  if (frame.touchPhase == TouchPhase::None && !(frame.held & btn::kA))
     suppressEraser_ = false;
-  if (inkHidden_ && annotations_.tool() == PenTool::Eraser &&
-      (intent.kind == IntentKind::AnnotationEraseAt || (frame.held & btn::kA))) {
+  if (inkHidden_ && (intent.kind == IntentKind::AnnotationEraseAt ||
+                     (frame.touchPhase == TouchPhase::Down && router_.drawingStroke()) ||
+                     (frame.held & btn::kA))) {
     inkHidden_ = false;
     suppressEraser_ = true;
   }
@@ -1387,14 +1526,15 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   if (inkHidden_ && ((frame.touchPhase == TouchPhase::Down && frame.ty < 206) ||
                      (frame.held & btn::kA) || intent.kind == IntentKind::AnnotationSetTool))
     inkHidden_ = false;
-  if (!finishedStroke.empty()) {
+  if (!suppressEraser_ && !finishedStroke.empty()) {
     inkHidden_ = false;
-    auto [mw, mh] = vm_.mapDimensions();
-    VisibleWorldRect seen =
-        ViewportTransform::computeSeenBounds(mw, mh, vm_.w.x, vm_.w.y);
+    const auto seen = ViewportTransform::mapBounds(vm_, false);
     annotations_.addStroke(vm_.w.map, vm_.mapInstanceId, sessionGen_,
                            annotations_.tool(), finishedStroke, seen);
   }
+
+  if (frame.touchPhase == TouchPhase::Up)
+    suppressEraser_ = false;
 
   // Key-driven annotation cursor movement & drawing
   if (intent.kind != IntentKind::CycleLanguage && annotations_.isWritingMode()) {
@@ -1406,9 +1546,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
       annotations_.liftPen();
     if (!suppressEraser_ && intent.kind == IntentKind::None && frame.touchPhase == TouchPhase::None &&
         (dx != 0 || dy != 0 || ((frame.pressed & btn::kA) && annotations_.tool() != PenTool::Line))) {
-      auto [mw, mh] = vm_.mapDimensions();
-      VisibleWorldRect seen =
-          ViewportTransform::computeSeenBounds(mw, mh, vm_.w.x, vm_.w.y);
+      const auto seen = ViewportTransform::mapBounds(vm_, false);
       annotations_.moveKeyCursor(dx, dy, (frame.held & btn::kA) != 0,
                                  vm_.w.map, vm_.mapInstanceId, sessionGen_,
                                  seen);
@@ -1418,10 +1556,13 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   // Handle global language switch first: zero world progression, zero confirm leak!
   if (intent.kind == IntentKind::CycleLanguage) {
     annotations_.liftPen();
+    relabelNotice(statusBanner_,prefs_.language,cycleLanguage(prefs_.language));
     backlogPage_ = returnPage_ = 0;
     prefs_.language = cycleLanguage(prefs_.language);
     vm_.language = static_cast<U>(prefs_.language);
     if (vm_.wait == Wait::Name && nameInputInitialized_) {
+      namePinyin_.clear();
+      nameCandidatePage_ = 0;
       if (vm_.nameInputActor() != 28)
         nameCharsetPage_ = 0;
       syncDefaultName();
@@ -1459,6 +1600,10 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
           TabCategory::Inventory, TabCategory::Skills, TabCategory::Equip,
           TabCategory::Party,     TabCategory::SaveLoad,
       };
+      if (intent.value == 7 || intent.value == 8) {
+        menu_.open(vm_, sessionGen_, intent.value == 7 ? TabCategory::Settings : TabCategory::Gallery, true);
+        break;
+      }
       int idx = std::clamp(intent.value, 0, 4);
       menu_.open(vm_, sessionGen_, kMap[idx], true);
     }
@@ -1510,9 +1655,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   case IntentKind::EnterAnnotation:
     router_.clearMapQueue();
     if (vm_.wait == Wait::End && mapExpanded_) {
-      auto [mw, mh] = vm_.mapDimensions();
-      VisibleWorldRect seen =
-          ViewportTransform::computeSeenBounds(mw, mh, vm_.w.x, vm_.w.y);
+      const auto seen = ViewportTransform::mapBounds(vm_, false);
       annotations_.setKeyCursor(int16_t(vm_.w.x * 16 + 8),
                                 int16_t(vm_.w.y * 16 + 8), seen);
       annotations_.setWritingMode(true);
@@ -1527,7 +1670,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
     annotations_.setWritingMode(false);
     break;
   case IntentKind::AnnotationSetTool:
-    if (intent.value >= 0 && intent.value <= 2)
+    if (intent.value >= 0 && intent.value <= int(PenTool::Key))
       annotations_.setTool(static_cast<PenTool>(intent.value));
     break;
   case IntentKind::AnnotationUndo:
@@ -1581,7 +1724,8 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
         finishScriptSave(false);
       if (act.requestSaveSlot && slots_ && annFiles_) {
         const U elapsed = U(std::min<uint64_t>(UINT32_MAX, playTicks_ / 60));
-        auto sr = saveSlot(*slots_, *annFiles_, act.targetSlot, elapsed);
+        auto sr = saveSlot(*slots_, *annFiles_, act.targetSlot, elapsed,
+                           menu_.slotSummaries()[act.targetSlot].damaged);
         if (sr.ok) {
           menu_.close(vm_, sessionGen_);
           finishScriptSave(true);
@@ -1590,7 +1734,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
         auto lr = loadSlot(*slots_, *annFiles_, act.targetSlot, true, true);
         if (lr.ok) {
           titleActive_ = false;
-          menu_.close(vm_, sessionGen_);
+          menu_.close(vm_, sessionGen_, false);
         }
       }
     } else if (vm_.wait == Wait::Shop) {
@@ -1632,6 +1776,7 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
     vmIn.choice = intent.choice;
     vmIn.confirm = intent.confirm;
     vmIn.target = intent.target;
+    vmIn.cancel = intent.cancel;
     vmIn.skill = intent.skill;
     U prevMap = vm_.w.map;
     tickVm(vmIn);
@@ -1739,13 +1884,23 @@ const SceneView &PresentationApp::step(const InputFrame &frame) {
   if (vm_.wait == Wait::Title) battleSounds_.clear();
   mixBattleSound(pendingSeCues_);
   syncMessageWithVm();
-  rebuildView(frame.slider3d);
+  if (present) {
+    rebuildView(frame.slider3d);
+  } else {
+    // Keep hit testing on the last displayed frame. Consume each sound edge once.
+    cachedView_.seCues.clear();
+    const auto mode = currentMode();
+    sceneMusic(cachedView_,vm_,mode,vm_.show.gameOver && mode==SceneMode::Title);
+    if (titleActive_ && mode != SceneMode::Title)
+      cachedView_.bgmName = vm_.systemVisualInfo().titleMusic;
+    deliverAudio();
+  }
   return cachedView_;
 }
 
 SaveTransactionResult PresentationApp::saveSlot(SlotFiles &slots,
                                                 AnnotationFiles &annFiles,
-                                                U slot, U seconds) {
+                                                U slot, U seconds, bool confirmRebuild) {
   SaveTransactionResult res;
   if (slot >= 6) {
     res.errorCode = "INVALID_SLOT";
@@ -1753,12 +1908,19 @@ SaveTransactionResult PresentationApp::saveSlot(SlotFiles &slots,
   }
   try {
     U previous = sessionGen_;
-    sessionGen_ = Save::write(slots, vm_, slot, seconds);
+    sessionGen_ = Save::write(slots, vm_, slot, seconds, confirmRebuild);
     annotations_.advanceGeneration(previous, sessionGen_);
-    const auto now = std::time(nullptr);
-    std::string sidecar = annotations_.serializeSidecar(
-        slot, sessionGen_, vm_.mapInstanceId, now > 0 ? U(now) : 0);
-    bool stored = annFiles.writeSidecar(slot, sessionGen_, sidecar);
+    menu_.tabMemory().advanceGeneration(previous, sessionGen_);
+    bool stored = false;
+    try {
+      const auto now = std::time(nullptr);
+      std::string sidecar = annotations_.serializeSidecar(
+          slot, sessionGen_, vm_.mapInstanceId, now > 0 ? U(now) : 0, &menu_.tabMemory());
+      stored = annFiles.writeSidecar(slot, sessionGen_, sidecar);
+    } catch (const std::exception &) {
+      // Save::write has already committed and verified the main slot.
+      stored = false;
+    }
     if (&slots == slots_)
       menu_.refreshSlotSummaries(slots_, vm_, int(slot));
     if (!stored) {
@@ -1773,8 +1935,8 @@ SaveTransactionResult PresentationApp::saveSlot(SlotFiles &slots,
     res.ok = true;
     res.generation = sessionGen_;
     res.sidecarStatus = SidecarStatus::Ok;
-    statusBanner_ = biText(prefs_.language, "已保存至槽位 ", "保存完了 ") +
-                    std::to_string(slot + 1);
+    statusBanner_ = slot == 5 ? biText(prefs_.language, "已快速保存", "クイックセーブ完了")
+        : biText(prefs_.language, "已保存至槽位 ", "保存完了 ") + "0" + std::to_string(slot + 1);
   } catch (const std::exception &e) {
     res.ok = false;
     res.errorCode = e.what();
@@ -1803,7 +1965,6 @@ SaveTransactionResult PresentationApp::loadSlot(SlotFiles &slots,
     creditsOpen_ = false;
     // v1 has no read history or tab snapshot. A generation can recur across slots.
     readLog_.clear();
-    menu_.clearScenery();
     menu_.tabMemory().clear();
     battleLogHistory_.clear();
     resetBattlePlayback();
@@ -1817,12 +1978,22 @@ SaveTransactionResult PresentationApp::loadSlot(SlotFiles &slots,
     guideOpen_ = inkHidden_ = suppressEraser_ = previousBattle_ = false;
     backlogPage_ = backlogScroll_ = 0;
 
-    std::string sidecarBytes = annFiles.readSidecar(slot, gen);
-    SidecarStatus st = annotations_.loadSidecar(sidecarBytes, slot, gen, vm_.w.map, vm_.mapInstanceId);
+    SidecarStatus st;
+    try {
+      std::string sidecarBytes = annFiles.readSidecar(slot, gen);
+      st = annotations_.loadSidecar(sidecarBytes, slot, gen, vm_.w.map, vm_.mapInstanceId, &menu_.tabMemory());
+    } catch (const std::exception &) {
+      annotations_.clear();
+      st = SidecarStatus::IoError;
+    }
     res.ok = true;
     res.generation = gen;
     res.sidecarStatus = st;
-    if (st == SidecarStatus::Corrupt || st == SidecarStatus::GenerationMismatch) {
+    if (st == SidecarStatus::IoError) {
+      res.errorCode = "ANN_READ_FAIL";
+      errorCode_.clear();
+      statusBanner_ = biText(prefs_.language, "已读档，批注读取失败", "読込完了、メモ読込失敗");
+    } else if (st == SidecarStatus::Corrupt || st == SidecarStatus::GenerationMismatch) {
       res.errorCode =
           (st == SidecarStatus::Corrupt) ? "ANN_CORRUPT" : "ANN_GEN_MISMATCH";
       errorCode_.clear();
@@ -1834,11 +2005,14 @@ SaveTransactionResult PresentationApp::loadSlot(SlotFiles &slots,
                       res.errorCode;
     } else {
       errorCode_.clear();
-      statusBanner_ = biText(prefs_.language, "已读取槽位 ", "読込完了 ") +
-                      std::to_string(slot + 1);
+      statusBanner_ = slot == 5 ? biText(prefs_.language, "已读取快速存档", "クイックロード完了")
+          : biText(prefs_.language, "已读取槽位 ", "読込完了 ") + "0" + std::to_string(slot + 1);
     }
     syncMessageWithVm();
+    pendingFadeOutMs_ = -1;
+    pendingBgmPlay_ = true;
     rebuildView(0.0f);
+    pendingBgmPlay_ = true; // The outer input frame also rebuilds before audio consumption.
   } catch (const std::exception &e) {
     res.ok = false;
     res.errorCode = e.what();

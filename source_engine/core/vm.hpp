@@ -26,10 +26,11 @@ struct VisibleEventInfo {
   int x = 0, y = 0;
   U trigger = 0, layer = 0, pageId = 0;
   bool actionable = false;
+  U visualRow = 0; // 1-based grid row; pageId is the script ID and can be zero.
 };
 struct EventPageVisual {
   U eventId = 0, pageId = 0;
-  uint8_t dir = 2, pattern = 1;
+  uint8_t dir = 2, pattern = 1, animation = 0;
   bool translucent = false;
   int32_t charIndex = 0;
   std::string charName;
@@ -68,6 +69,7 @@ struct BattleLogEvent {
     Defeat = 9,
     ActorFriendlyFire = 10,
     EnemyFriendlyFire = 11,
+    StateDamage = 12,
   };
   Kind kind = Kind::ActorAttack;
   int actorId = 0;
@@ -229,6 +231,8 @@ class VM {
   bool execIsParallel = false;
   bool execYielded = false;
   void branch(const Command &c, bool yes);
+  bool partyAllDead() const;
+  void checkMapDefeat();
   void execute(const Command &c);
   bool checkTroopPages();
   void finishBattle();
@@ -299,6 +303,15 @@ public:
   std::map<U, U> hits;
   Wait wait = Wait::Run;
   U token = 0, language = 0, ticks = 0, lastPage = 0, lastPC = 0, lastOp = 0;
+  // RPG_RT.emt subtree rooted at 50. Same-map teleports do not rebuild a floor.
+  static bool randomFloor(U map) {
+    return (map >= 50 && map <= 69) || map == 71 || map == 72;
+  }
+  U floorSerial = 0;
+  void bindMapInstance() {
+    mapInstanceId = randomFloor(w.map) ? 0x80000000u | (++floorSerial & 0x7fffffffu)
+                                      : w.map + 1;
+  }
   U mapInstanceId = 1, parallelQuota = 32, parallelSlices = 0, parallelLoops = 0;
   std::string text;
   // Ephemeral visual effect state driven by RM2k commands (not serialized into RUIN v1 save stream)
@@ -311,14 +324,29 @@ public:
     int dir = -1, graphic = -1, speed = 4, opacity = 255;
     int dx = 0, dy = 0, left = 0, duration = 1;
     bool locked = false, through = false, animate = true;
-    U page = 0;
+    U visualRow = 0;
   };
   struct Camera {
     int x = 0, y = 0, sx = 0, sy = 0, tx = 0, ty = 0, left = 0, duration = 1;
     int lockX = -1, lockY = -1;
   };
   struct Footstep {
-    int dx = 0, dy = 0, left = 0, duration = 1, foot = 0;
+    static constexpr int frames(bool fast) { return fast ? 3 : 6; }
+    int fromX = 0, fromY = 0, left = 0, duration = 1, foot = 0;
+    int offset(int from, int remaining) const {
+      int pixels = from * std::max(0, remaining);
+      return (pixels + (pixels < 0 ? -duration / 2 : duration / 2)) / duration;
+    }
+    int x() const { return offset(fromX, left - 1); }
+    int y() const { return offset(fromY, left - 1); }
+    void begin(int dx, int dy, bool fast) {
+      // tick() already decremented left. Start at the last drawn pixel
+      // even when a quick turn interrupts an unfinished step.
+      fromX = offset(fromX, left) - 16 * dx;
+      fromY = offset(fromY, left) - 16 * dy;
+      duration = left = frames(fast);
+      foot ^= 1;
+    }
   };
   struct Show {
     Footstep walk;
@@ -340,6 +368,12 @@ public:
   int flashTotal = 0, flashRem = 0;
   int shakePower = 0, shakeSpeed = 0, shakeRem = 0, shakeOffsetX = 0;
   std::set<int> playerRenamedActors;
+  // Borrowed script strings have the same lifetime as pages. Never cache player input.
+  struct LegacyNames {
+    std::set<int> input;
+    std::set<std::pair<int, Bytes>> assigned;
+  };
+  mutable std::shared_ptr<const LegacyNames> legacyNames;
   int numberDigits() const { return wait == Wait::Number ? numDigits : 0; }
   int nameInputActor() const { return wait == Wait::Name ? actor : 0; }
   int liveKeyState = 0;
@@ -350,6 +384,7 @@ public:
   void updateVisualTimers();
   int pictureValue(int id, const Effect &picture, size_t index, int fallback) const;
   std::pair<U, U> mapDimensions() const;
+  std::pair<int, int> cameraOrigin(bool walking) const;
   bool isTilePassable(U x, U y, int dir) const;
   bool hasMap(U id) const;
   void enterMapClean(U map, U x, U y);
@@ -359,6 +394,7 @@ public:
   void invokeCommonEvent(U id);
   int itemPrice(int itemId) const;
   // A zero base price marks non-tradable items. A base price of one is distinct.
+  bool counterAt(int x, int y) const;
   bool canSell(int id) const {
     return shop.type != 1 && id > 0 && id < int(w.items.size()) &&
            w.items[id] > 0 && itemPrice(id) > 0;
@@ -373,6 +409,7 @@ public:
     }
   }
   int itemType(int itemId) const;
+  bool partyHasItem(int item) const;
   bool usesTwoWeapons(int actorId) const;
   bool fixedEquipment(int actorId) const;
   bool canLearnOrGrow(int actorId, int item) const;

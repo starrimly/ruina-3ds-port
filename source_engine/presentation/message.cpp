@@ -79,6 +79,7 @@ bool parseBracketExpr(const std::string &s, size_t pos,
 }
 
 struct ExpandContext {
+  int leader;
   const std::map<int, std::string> &names;
   const std::map<int, int32_t> &vars;
   const std::set<int> &playerRenamed;
@@ -195,6 +196,7 @@ void expandRecursive(const std::string &raw, ExpandContext &ctx,
         int id = 0;
         size_t endPos = 0;
         if (parseBracketExpr(raw, i + 2, ctx.vars, id, endPos)) {
+          if (!id) id = ctx.leader;
           if (visitingNames.count(id) || depth >= MessageInstance::kMaxMacroDepth) {
             ctx.result.cycleDetected = true;
             std::string fb = "\\N[" + std::to_string(id) + "]";
@@ -245,10 +247,10 @@ void expandRecursive(const std::string &raw, ExpandContext &ctx,
         }
       }
       // Unrecognized escape falls back safely without infinite loop.
-      std::string one(1, code);
+      auto one = raw.substr(i + 1, utf8CharBytes(static_cast<unsigned char>(code)));
       appendSpanText(ctx.result, ctx.curColor, one);
       ++ctx.result.codepoints;
-      i += 2;
+      i += 1 + one.size();
       continue;
     }
     size_t step = utf8CharBytes(static_cast<unsigned char>(raw[i]));
@@ -324,7 +326,8 @@ ExpandedText expandControlText(
         localVars[static_cast<int>(i)] = vm.w.vars[i];
     }
   }
-  ExpandContext ctx{namesOverride ? *namesOverride : vm.w.names,
+  ExpandContext ctx{vm.w.party.empty() ? 0 : vm.w.party.front(),
+                    namesOverride ? *namesOverride : vm.w.names,
                     varsOverride ? *varsOverride : localVars,
                     playerRenamedOverride ? *playerRenamedOverride
                                           : vm.playerRenamedActors,
@@ -391,103 +394,87 @@ MessageInstance::MessageInstance(U id, U token, U generation, const VM &vm,
   }
 }
 
-std::vector<ControlAnchor> MessageInstance::revealStep(size_t codepoints) {
-  std::vector<ControlAnchor> newlyTriggered;
-  size_t total = totalVisibleCodepoints();
-  if (total == 0) {
-    revealedRatioPermille = 1000;
-    return newlyTriggered;
-  }
+std::vector<ControlAnchor> MessageInstance::advance(size_t budget, bool fast) {
+  std::vector<ControlAnchor> fired;
   if (pendingPauseFrames > 0) {
     --pendingPauseFrames;
-    return newlyTriggered;
+    return fired;
   }
-  if (waitingForKeyAnchor) {
-    return newlyTriggered;
-  }
-  size_t prevRevealed = revealedCodepoints();
-  size_t effectiveStep = instantMode ? total : codepoints;
-  size_t nextRevealed = std::min(total, prevRevealed + effectiveStep);
-  revealedRatioPermille = (nextRevealed * 1000 + total - 1) / total;
-  if (nextRevealed == total)
-    revealedRatioPermille = 1000;
+  if (waitingForKeyAnchor)
+    return fired;
 
-  auto collect = [&](std::vector<ControlAnchor> &anchors, size_t segTotal) {
-    size_t limit = (segTotal * revealedRatioPermille) / 1000;
-    if (revealedRatioPermille >= 1000)
-      limit = segTotal;
-    for (auto &a : anchors) {
-      if (!a.executed && a.codepointOffset <= limit) {
-        a.executed = true;
-        ++executedAnchorCount;
-        newlyTriggered.push_back(a);
-        if (a.kind == '>')
-          instantMode = true;
-        else if (a.kind == '<')
-          instantMode = false;
-        else if (a.kind == 'S')
-          textSpeed = a.param;
-        else if (a.kind == '.')
-          pendingPauseFrames = std::max(pendingPauseFrames, 15);
-        else if (a.kind == '|')
-          pendingPauseFrames = std::max(pendingPauseFrames, 60);
-        else if (a.kind == '!')
-          waitingForKeyAnchor = true;
-      }
-    }
-  };
-  if (activeLang_ == Language::Ja) {
-    collect(segment_.anchorsJa, segment_.codepointsJa);
-  } else if (activeLang_ == Language::Zh && !segment_.expandedZh.empty()) {
-    collect(segment_.anchorsZh, segment_.codepointsZh);
-  } else {
-    collect(segment_.anchorsJa, segment_.codepointsJa);
-    if (!segment_.expandedZh.empty())
-      collect(segment_.anchorsZh, segment_.codepointsZh);
+  // Execute the source script once, even when both translations are visible.
+  auto &anchors = segment_.anchorsJa;
+  const auto total = segment_.codepointsJa;
+  while (true) {
+    const auto limit = executedAnchorCount == anchors.size()
+                           ? total : anchors[executedAnchorCount].codepointOffset;
+    const auto step = fast || instantMode ? limit - visibleJa_
+                                          : std::min(budget, limit - visibleJa_);
+    visibleJa_ += step;
+    if (!fast && !instantMode)
+      budget -= step;
+    if (visibleJa_ < limit || executedAnchorCount == anchors.size())
+      break;
+    auto &a = anchors[executedAnchorCount++];
+    a.executed = true;
+    fired.push_back(a);
+    if (a.kind == '>')
+      instantMode = true;
+    else if (a.kind == '<') {
+      instantMode = false;
+      if (!fast) budget = 0;
+    } else if (a.kind == 'S')
+      textSpeed = a.param;
+    else if (a.kind == '!')
+      waitingForKeyAnchor = true;
+    else if (!fast && (a.kind == '.' || a.kind == '|'))
+      pendingPauseFrames = a.kind == '.' ? 15 : 60;
+    if (waitingForKeyAnchor || pendingPauseFrames)
+      break;
   }
-  if (instantMode && !isFullyRevealed() && !waitingForKeyAnchor &&
-      pendingPauseFrames == 0) {
-    revealedRatioPermille = 1000;
-    if (activeLang_ == Language::Ja)
-      collect(segment_.anchorsJa, segment_.codepointsJa);
-    else if (activeLang_ == Language::Zh && !segment_.expandedZh.empty())
-      collect(segment_.anchorsZh, segment_.codepointsZh);
-    else {
-      collect(segment_.anchorsJa, segment_.codepointsJa);
-      if (!segment_.expandedZh.empty())
-        collect(segment_.anchorsZh, segment_.codepointsZh);
+
+  // Interpolate only within the corresponding phrase, never past a pending stop.
+  size_t ja0 = 0, zh0 = 0, ja1 = total, zh1 = segment_.codepointsZh;
+  size_t j = 0;
+  for (const auto &a : anchors) {
+    if (a.kind != '!' && a.kind != '.' && a.kind != '|') continue;
+    const auto &zh = segment_.anchorsZh;
+    while (j < zh.size() && zh[j].kind != a.kind) ++j;
+    if (j == zh.size()) break;
+    const auto offset = zh[j++].codepointOffset;
+    if (!a.executed) {
+      ja1 = a.codepointOffset;
+      zh1 = offset;
+      break;
     }
+    ja0 = a.codepointOffset;
+    zh0 = offset;
   }
-  return newlyTriggered;
+  visibleZh_ = ja1 == ja0 ? zh1 : zh0 + (zh1 - zh0) * (visibleJa_ - ja0) / (ja1 - ja0);
+  if (waitingForKeyAnchor || pendingPauseFrames)
+    visibleZh_ = zh0;
+  revealedRatioPermille = total ? (visibleJa_ * 1000 + total - 1) / total : 1000;
+  return fired;
+}
+
+std::vector<ControlAnchor> MessageInstance::revealStep(size_t codepoints) {
+  return advance(codepoints, false);
 }
 
 std::vector<ControlAnchor> MessageInstance::revealAll() {
   pendingPauseFrames = 0;
   waitingForKeyAnchor = false;
-  return revealStep(totalVisibleCodepoints() + 1);
+  return advance(0, true);
 }
 
 bool MessageInstance::isFullyRevealed() const {
-  return (revealedRatioPermille >= 1000 || totalVisibleCodepoints() == 0) &&
-         !waitingForKeyAnchor;
+  return visibleJa_ == segment_.codepointsJa && !waitingForKeyAnchor &&
+         !pendingPauseFrames && executedAnchorCount == segment_.anchorsJa.size();
 }
 
 void MessageInstance::relayout(Language newLang) {
-  // Preserve revealedRatioPermille and already-executed anchors!
-  // Never replay past pauses or leak unrevealed tail on language switch.
   activeLang_ = newLang;
-  auto syncExecuted = [&](std::vector<ControlAnchor> &anchors, size_t segTotal) {
-    size_t limit =
-        revealedRatioPermille >= 1000
-            ? segTotal
-            : (segTotal * revealedRatioPermille) / 1000;
-    for (auto &a : anchors) {
-      if (a.codepointOffset <= limit)
-        a.executed = true;
-    }
-  };
-  syncExecuted(segment_.anchorsJa, segment_.codepointsJa);
-  syncExecuted(segment_.anchorsZh, segment_.codepointsZh);
 }
 
 std::string MessageInstance::fullDisplayText() const {
@@ -521,42 +508,26 @@ size_t MessageInstance::totalVisibleCodepoints() const {
 }
 
 size_t MessageInstance::revealedCodepoints() const {
-  size_t total = totalVisibleCodepoints();
-  if (revealedRatioPermille >= 1000)
-    return total;
-  return (total * revealedRatioPermille) / 1000;
+  if (activeLang_ == Language::Zh && !segment_.expandedZh.empty()) return visibleZh_;
+  if (activeLang_ == Language::Bilingual && visibleZh_ && segment_.expandedZh != segment_.expandedJa)
+    return visibleJa_ + 1 + visibleZh_;
+  return visibleJa_;
 }
 
 std::string MessageInstance::visibleJaText() const {
-  if (revealedRatioPermille >= 1000)
-    return segment_.expandedJa;
-  size_t jaLim = (segment_.codepointsJa * revealedRatioPermille) / 1000;
-  return prefixUtf8Codepoints(segment_.expandedJa, jaLim);
+  return prefixUtf8Codepoints(segment_.expandedJa, visibleJa_);
 }
 
 std::string MessageInstance::visibleZhText() const {
-  if (segment_.expandedZh.empty())
-    return {};
-  if (revealedRatioPermille >= 1000)
-    return segment_.expandedZh;
-  size_t zhLim = (segment_.codepointsZh * revealedRatioPermille) / 1000;
-  return prefixUtf8Codepoints(segment_.expandedZh, zhLim);
+  return prefixUtf8Codepoints(segment_.expandedZh, visibleZh_);
 }
 
 std::vector<ColoredSpan> MessageInstance::visibleJaSpans() const {
-  if (revealedRatioPermille >= 1000)
-    return segment_.spansJa;
-  size_t jaLim = (segment_.codepointsJa * revealedRatioPermille) / 1000;
-  return sliceSpansByCodepoints(segment_.spansJa, jaLim);
+  return sliceSpansByCodepoints(segment_.spansJa, visibleJa_);
 }
 
 std::vector<ColoredSpan> MessageInstance::visibleZhSpans() const {
-  if (segment_.spansZh.empty())
-    return {};
-  if (revealedRatioPermille >= 1000)
-    return segment_.spansZh;
-  size_t zhLim = (segment_.codepointsZh * revealedRatioPermille) / 1000;
-  return sliceSpansByCodepoints(segment_.spansZh, zhLim);
+  return sliceSpansByCodepoints(segment_.spansZh, visibleZh_);
 }
 
 std::vector<ColoredSpan> MessageInstance::visibleSpans() const {
@@ -580,7 +551,7 @@ std::vector<ColoredSpan> MessageInstance::visibleSpans() const {
 }
 
 std::string MessageInstance::visibleText() const {
-  if (revealedRatioPermille >= 1000)
+  if (isFullyRevealed())
     return fullDisplayText();
   const bool hasZh = !segment_.expandedZh.empty();
   if (activeLang_ == Language::Bilingual && hasZh &&
@@ -593,7 +564,7 @@ std::string MessageInstance::visibleText() const {
 }
 
 void ReadLog::record(const MessageInstance &msg) {
-  if (msg.revealedRatioPermille == 0 && msg.totalVisibleCodepoints() > 0)
+  if (!msg.revealedCodepoints())
     return; // Never record completely unrevealed messages.
   std::string ja = msg.visibleJaText();
   std::string zh = msg.visibleZhText();

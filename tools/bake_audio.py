@@ -3,6 +3,7 @@ independently addressable 1024-frame RUINAUD IMA-ADPCM containers and audio_inde
 from __future__ import annotations
 
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashlib import sha256
 import json
@@ -23,28 +24,18 @@ MIDI_WAV_DIR = BASE / "midi_wav"
 # The cache key must change when either rendering or quantization changes.
 ENCODING = "f32-ima-adaptive-v1"
 
-DEFAULT_FLUIDSYNTH = Path("work/fluidsynth.exe")
-DEFAULT_SOUNDFONT = Path("work/soundfonts/gm.sf2")
-
-
 def find_fluidsynth() -> Path:
-    if DEFAULT_FLUIDSYNTH.is_file():
-        return DEFAULT_FLUIDSYNTH
-    found = shutil.which("fluidsynth")
-    if found:
-        return Path(found)
-    raise FileNotFoundError("fluidsynth executable not found")
+    exe = Path(os.getenv("RUINA_FLUIDSYNTH") or shutil.which("fluidsynth") or "tools/bin/fluidsynth.exe")
+    if not exe.is_file():
+        raise FileNotFoundError("Set RUINA_FLUIDSYNTH or add fluidsynth to PATH")
+    return exe.resolve()
 
 
 def find_soundfont() -> Path:
-    if DEFAULT_SOUNDFONT.is_file():
-        return DEFAULT_SOUNDFONT
-    sf_dir = Path("work/soundfonts")
-    if sf_dir.is_dir():
-        cands = sorted(sf_dir.rglob("*.sf2"))
-        if cands:
-            return cands[0]
-    raise FileNotFoundError("GM SoundFont (.sf2) not found")
+    sf = Path(os.getenv("RUINA_SOUNDFONT", "tools/soundfonts/GeneralUser-GS.sf2"))
+    if not sf.is_file():
+        raise FileNotFoundError("Set RUINA_SOUNDFONT to the GeneralUser-GS.sf2 file")
+    return sf.resolve()
 
 
 def render_midi(mid_path: Path, src_sha: str, fs_bin: Path, sf2: Path, rate: int) -> Path:
@@ -146,6 +137,36 @@ def transcode(path: Path, channels: int, rate: int, identity: bytes, encoder: Pa
     return data, frames, len(blocks)
 
 
+def runtime_tracks(bake: Path, engine: Path, manifest: dict) -> dict:
+    """Match full command strings, length-prefixed boot fields and native cues."""
+    import re
+    pages = unpack((bake / "pages.bin").read_bytes(), b"RUEVENT",
+                   (bake / "inputs.json").read_bytes())
+    names = set()
+    for row in pages.values():
+        offset = 0
+        while offset < len(row):
+            _, _, n, args = struct.unpack_from("<IIII", row, offset)
+            offset += 16
+            if n:
+                names.add(row[offset:offset+n].lower())
+            offset += n + args * 4
+        if offset != len(row):
+            raise ValueError("invalid event record")
+    boot = (bake / "boot.bin").read_bytes().lower()
+    for path in engine.rglob("*"):
+        if path.suffix in (".cpp", ".hpp", ".h", ".inc"):
+            names.update(re.findall(rb'"([^"\n]*)"', path.read_bytes().lower()))
+    keep = {}
+    for path, entry in manifest.items():
+        name = entry["logic_key"].split("/", 1)[1].encode().lower()
+        if name in names or struct.pack("<H", len(name)) + name in boot:
+            keep[path] = entry
+        else:
+            print("[unused]", entry["logic_key"], entry["bytes"])
+    return keep
+
+
 def write_audio_index(entries: list[dict], out_path: Path) -> None:
     # Header: magic "RUINAIDX" (8B) + u32 count
     # Entry: u16 key_len, u16 rel_len, u32 rate, u32 frames, u16 channels, u16 pad, u32 blocks + key + rel
@@ -173,6 +194,70 @@ def write_audio_index(entries: list[dict], out_path: Path) -> None:
     out_path.write_bytes(bytes(buf))
 
 
+def midi_frames(data: bytes, rate: int):
+    """Convert SMF ticks using the shared tempo map, rounding only at the destination."""
+    magic, size, fmt, tracks, division = struct.unpack_from(">4sIHHH", data)
+    if magic != b"MThd" or fmt > 1 or not 0 < division < 32768:
+        raise ValueError("expected PPQN format 0/1")
+    pos, end = 8 + size, 0
+    tempos, marks = [], set()
+
+    def vlq():
+        nonlocal pos
+        value = 0
+        for _ in range(4):
+            b = data[pos]
+            pos += 1
+            value = (value << 7) | (b & 127)
+            if b < 128:
+                return value
+        raise ValueError("invalid delta")
+
+    for _ in range(tracks):
+        name, length = struct.unpack_from(">4sI", data, pos)
+        pos += 8
+        stop = pos + length
+        if name != b"MTrk" or stop > len(data):
+            raise ValueError("bad track")
+        tick = running = 0
+        while pos < stop:
+            tick += vlq()
+            if data[pos] >= 128:
+                running = data[pos]
+                pos += 1
+            if running in (0xff, 0xf0, 0xf7):
+                meta = data[pos] if running == 0xff else None
+                pos += int(meta is not None)
+                n = vlq()
+                if meta == 81 and n == 3:
+                    tempos.append((tick, int.from_bytes(data[pos:pos+n], "big")))
+                pos += n
+                if meta == 47:
+                    break
+            elif 128 <= running < 240:
+                if running >> 4 == 11 and data[pos] == 111:
+                    marks.add(tick)
+                pos += 1 if running >> 4 in (12, 13) else 2
+            else:
+                raise ValueError("bad running status")
+        if pos > stop:
+            raise ValueError("truncated event")
+        pos = stop
+        end = max(tick, end)
+
+    def frame(t):
+        last, tempo, weighted = 0, 500000, 0
+        for change, us in sorted(tempos, key=lambda item: item[0]):
+            if change > t:
+                break
+            weighted += (change-last)*tempo
+            last, tempo = change, us
+        scale = division * 1000000
+        return ((weighted+(t-last)*tempo)*rate+scale//2)//scale
+
+    return [frame(t) for t in sorted(marks)], frame(end)
+
+
 def process_one(name: str, item: dict, identity: bytes, fs_bin: Path, sf2: Path, rate: int, encoder: Path) -> tuple[str, dict]:
     path = Path(name)
     if sha256(path.read_bytes()).hexdigest() != item["sha256"]:
@@ -196,8 +281,32 @@ def process_one(name: str, item: dict, identity: bytes, fs_bin: Path, sf2: Path,
         data, total_frames, blocks_count = transcode(src_wav, channels, rate, identity, encoder)
         ima_path.write_bytes(data)
 
+    extra = {}
+    if item["format"] == "mid":
+        marks, end = midi_frames(path.read_bytes(), rate)
+        start = marks[0] if marks else 0
+        once = (path.stem.casefold().startswith(("jアイテム", "jファンファーレ", "j宿", "j戦闘終了", "ゲームオーバー"))
+                or end - start < rate // 100)
+        if once:
+            start, end = 0, total_frames  # retain the final release
+        elif end < total_frames:
+            blocks_count = (end + 1023) // 1024
+            raw = unpack(data, b"RUINAUD", identity)
+            blocks = {i: raw[i] for i in range(1, blocks_count+1)}
+            n = (end-1)%1024 + 1
+            blocks[blocks_count] = struct.pack("<H", n) + raw[blocks_count][2:12+n-1]
+            data = pack(b"RUINAUD", identity, blocks)
+            total_frames = end
+        if not 0 <= start < end == total_frames or channels != 2:
+            raise ValueError(path)
+        extra = dict(cc111=bool(marks), markerFrames=marks, loopStartFrame=start,
+                     loopEndFrame=end, oneShot=once)
+        data = struct.pack("<8sHHIII", b"RUINAUD", 2, 24, start, end, once) + data
+        ima_name = sha256(data).hexdigest()[:20] + ".ima"
+        (OUT / ima_name).write_bytes(data)
     h = sha256(data).hexdigest()
     return name, {
+        **extra,
         "status": "decoded",
         "source_format": item["format"],
         "logic_key": logic_key,

@@ -37,7 +37,7 @@ using Layout = ViewportTransform;
 
 // Hit test the last displayed page. The captured index is absolute, including scroll.
 Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRouter &router,
-              int x, int y) {
+              int x, int y, const SceneView *displayed) {
   Press hit;
   auto take = [&](Control kind, Rect r, int index = 0) {
     if (r.contains(x, y))
@@ -61,16 +61,17 @@ Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRou
     for (int i = 0; i < 6; ++i)
       take(Control::Row, Layout::titleRect(i), i);
   } else if (mode == SceneMode::Menu || mode == SceneMode::Gallery ||
-             mode == SceneMode::Shop || mode == SceneMode::Credits) {
+             mode == SceneMode::Shop) {
     int total = menu ? int(menu->items.size()) : 0;
-    int start = Layout::listStart(menu ? menu->focusIndex : 0, total, Layout::kMenuRows);
-    for (int i = 0; i < Layout::kMenuRows && start + i < total; ++i)
-      take(Control::Row, Layout::menuItemRect(i), start + i);
-    if (mode == SceneMode::Credits)
-      take(Control::Back, Layout::kFooterRect);
-    else
-      take(Control::Back, Layout::kMenuBack);
+    int start = Layout::listStart(menu ? menu->focusIndex : 0, total, Layout::kMenuRows, menu ? menu->scrollAnchor : -1);
+    if (!(mode == SceneMode::Shop && menu && menu->awaitingConfirm)) {
+      for (int i = 0; i < Layout::kMenuRows && start + i < total; ++i)
+        take(Control::Row, Layout::menuItemRect(i), start + i);
+    }
+    take(Control::Back, Layout::kMenuBack);
     if (mode == SceneMode::Shop && menu && menu->awaitingConfirm) {
+      take(Control::Tab, Layout::kShopMinus, 1);
+      take(Control::Tab, Layout::kShopPlus, 2);
       take(Control::Accept, Layout::kShopAccept);
       take(Control::Back, Layout::kShopCancel);
     }
@@ -87,7 +88,7 @@ Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRou
       } else {
         const int count = int(vm.fight.foes.size());
         for (int i = 0; i < count; ++i)
-          take(Control::Enemy, Layout::battleEnemyRect(i, count), i);
+          if (vm.fight.foes[i].present()) take(Control::Enemy, Layout::battleEnemyRect(i, count), i);
       }
     } else {
       for (int i = 0; i < 5; ++i)
@@ -99,6 +100,7 @@ Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRou
     else
       take(Control::History, Layout::kBattleBack);
   } else if (mode == SceneMode::Choice) {
+    take(Control::History, Layout::kChoiceHistory);
     int row = 0;
     const auto &options = vm.choices();
     int count = std::count_if(options.begin(), options.end(), [](auto &o) { return o.id != 4; });
@@ -118,6 +120,15 @@ Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRou
     for (int i = 0; i < 50; ++i)
       take(Control::Letter, Layout::nameCell(i), i);
     take(Control::Charset, Layout::kCharset);
+  } else if (mode == SceneMode::Credits) {
+    take(Control::Back, Layout::kFullFooter);
+  } else if (mode == SceneMode::Backlog) {
+    if (displayed && displayed->lastBattleAvailable) {
+      take(Control::History, Layout::kLastBattle);
+      take(Control::Back, Layout::kFooterRect);
+    } else {
+      take(Control::Back, Layout::kFullFooter);
+    }
   } else if (mode == SceneMode::Message) {
     take(Control::Advance, Layout::kAdvance);
     take(Control::Advance, Layout::kNext);
@@ -127,10 +138,13 @@ Press hitTest(const VM &vm, SceneMode mode, const MenuView *menu, const InputRou
   } else if (mode == SceneMode::Explore && vm.wait == Wait::End) {
     if (vm.w.canMenu) {
       take(Control::Party, Layout::kPartyQueueRect);
-      take(Control::Party, {218, 119, 90, 24});
     }
-    take(Control::History, Layout::kGuide);
-    for (int i = 0; i < 6; ++i)
+    if (!displayed || displayed->statusBanner.empty()) {
+      if (vm.w.canMenu)
+        take(Control::Party, Layout::kViewParty, 1);
+      take(Control::History, Layout::kGuide);
+    }
+    for (int i = 0; i < 9; ++i)
       if (vm.w.canMenu || i == 3 || i == 5)
         take(Control::Entry, Layout::handbookEntryRect(i), i);
   }
@@ -165,6 +179,7 @@ std::vector<int> InputRouter::battleItems(const VM &vm) const {
 
 bool InputRouter::computePath(const VM &vm, int targetX, int targetY) {
   queuedDirs_.clear();
+  finalBlockedStep_ = false;
   auto [w, h] = vm.mapDimensions();
   if (targetX < 0 || targetY < 0 || U(targetX) >= w || U(targetY) >= h)
     return false;
@@ -230,6 +245,7 @@ bool InputRouter::computePath(const VM &vm, int targetX, int targetY) {
   if (!reached && std::abs(gx - targetX) + std::abs(gy - targetY) == 1) {
     for (int d = 0; d < 4; ++d) {
       if (gx + dx[d] == targetX && gy + dy[d] == targetY) {
+        finalBlockedStep_ = true;
         queuedDirs_.push_back(d);
         break;
       }
@@ -243,7 +259,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
                           bool annotationWriting, PenTool annotationTool,
                           bool messageRevealed,
                           std::vector<WorldPoint> *outFinishedStroke,
-                          const MenuView *menu) {
+                          const MenuView *menu, const SceneView *displayed) {
   Intent out;
   out.sessionGen = sessionGen;
   out.waitToken = vm.token;
@@ -252,20 +268,28 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
   // Generate only directional repeats. A new edge is required after changing
   // maps, entering dialogue, opening a menu, touching the screen or resuming.
   int down = pressedDir(frame.pressed), held = pressedDir(frame.held);
-  if (vm.wait != Wait::End || (mode != SceneMode::Explore && mode != SceneMode::MapExpanded) ||
+  bool ui = mode == SceneMode::Menu || mode == SceneMode::Shop || mode == SceneMode::Battle ||
+            mode == SceneMode::NameInput || mode == SceneMode::Backlog || mode == SceneMode::Title ||
+            mode == SceneMode::SaveLoad || mode == SceneMode::Gallery || mode == SceneMode::Number ||
+            mode == SceneMode::Choice;
+  if (repeatMode_ != mode) repeatDir_ = -1;
+  repeatMode_ = mode;
+  // A held direction must not carry across an action into its next control.
+  if ((ui && (frame.pressed & (btn::kA | btn::kSelect))) ||
+      (!ui && (vm.wait != Wait::End || (mode != SceneMode::Explore && mode != SceneMode::MapExpanded))) ||
       frame.touchPhase != TouchPhase::None || (frame.pressed & (btn::kB | btn::kR | btn::kL |
       btn::kY | btn::kX | btn::kStart))) {
     repeatDir_ = -1;
   } else if (down >= 0) {
     repeatDir_ = down;
-    repeatDelay_ = 12;
+    repeatDelay_ = ui ? 18 : VM::Footstep::frames(frame.held & btn::kA);
     repeatMapInstance_ = vm.mapInstanceId;
   } else if (held < 0 || repeatDir_ != held || repeatMapInstance_ != vm.mapInstanceId) {
     repeatDir_ = -1;
   } else if (--repeatDelay_ == 0) {
     static constexpr uint32_t keys[] = {btn::kDown, btn::kLeft, btn::kRight, btn::kUp};
     frame.pressed |= keys[held];
-    repeatDelay_ = frame.held & btn::kA ? 3 : 6;
+    repeatDelay_ = ui ? 5 : VM::Footstep::frames(frame.held & btn::kA);
   }
   if (requireTouchRelease_) {
     if (frame.touchPhase == TouchPhase::None) {
@@ -289,9 +313,11 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
     originSession_ = sessionGen;
     originToken_ = vm.token;
     originLayout_ = frame.layoutId;
-    press_ = hitTest(vm, mode, menu, *this, frame.tx, frame.ty);
+    press_ = hitTest(vm, mode, menu, *this, frame.tx, frame.ty, displayed);
     touchDownX_ = frame.tx;
     touchDownY_ = frame.ty;
+    if (mode == SceneMode::MapExpanded)
+      touchDownBounds_ = Layout::mapBounds(vm);
     lastHeldX_ = frame.tx;
     lastHeldY_ = frame.ty;
   } else if (frame.touchPhase == TouchPhase::Hold) {
@@ -335,6 +361,8 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
     touchOriginValid_ = false;
   }
 
+  if (frame.pressed)
+    armedCommand_ = armedRow_ = -1;
   // GLOBAL L HIGHEST PRIORITY: if L is pressed on the same frame as A or touchUp,
   // switch language ONLY and discard confirmation / touch release selection.
   if ((frame.pressed & btn::kL) || (touchJustUp && press_.is(Control::Language))) {
@@ -349,15 +377,14 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
 
   // Annotation writing mode intercepts touch strokes and explicit toolbar.
   if (annotationWriting) {
-    auto [mw, mh] = vm.mapDimensions();
-    VisibleWorldRect seen = ViewportTransform::computeSeenBounds(mw, mh, vm.w.x, vm.w.y);
+    const auto seen = Layout::mapBounds(vm, false);
     auto toWorldPt = [&](int bx, int by) -> WorldPoint {
       int wx = seen.minWx + std::clamp(bx, 0, 319);
       int wy = seen.minWy + std::clamp(by, 0, 239);
       return {static_cast<int16_t>(wx), static_cast<int16_t>(wy)};
     };
     auto inToolbar = [](int x, int y) {
-      return ViewportTransform::kDoneButtonRect.contains(x, y) ||
+      return Layout::stampAt(x, y) >= 0 || ViewportTransform::kDoneButtonRect.contains(x, y) ||
              ViewportTransform::kAnnToolLineRect.contains(x, y) ||
              ViewportTransform::kAnnToolCircleRect.contains(x, y) ||
              ViewportTransform::kAnnToolEraserRect.contains(x, y) ||
@@ -385,6 +412,9 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
     if (frame.touchPhase == TouchPhase::Hold && touchOriginValid_) {
       if (inToolbar(touchDownX_, touchDownY_)) {
         auto same = [&](Rect r) { return r.contains(touchDownX_, touchDownY_) && r.contains(frame.tx, frame.ty); };
+        int stamp = Layout::stampAt(touchDownX_, touchDownY_);
+        if (stamp >= 0 && same(Layout::stampRect(stamp)))
+          return out;
         if (!same(Layout::kAnnHideRect) && !same(Layout::kAnnUndoRect) && !same(Layout::kDoneButtonRect) &&
             !same(Layout::kAnnToolLineRect) && !same(Layout::kAnnToolCircleRect) && !same(Layout::kAnnToolEraserRect))
           touchOriginValid_ = false;
@@ -410,6 +440,12 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       return out;
     }
     if (touchJustUp) {
+      int stamp = Layout::stampAt(upX, upY);
+      if (stamp >= 0 && stamp == Layout::stampAt(touchDownX_, touchDownY_)) {
+        out.kind = IntentKind::AnnotationSetTool;
+        out.value = stamp + 3;
+        return out;
+      }
       if (ViewportTransform::kDoneButtonRect.contains(upX, upY) &&
           ViewportTransform::kDoneButtonRect.contains(touchDownX_, touchDownY_)) {
         activeStrokePts_.clear();
@@ -457,7 +493,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
     }
     if (frame.pressed & btn::kX) {
       out.kind = IntentKind::AnnotationSetTool;
-      out.value = (int(annotationTool) + 1) % 3;
+      out.value = (int(annotationTool) + 1) % 8;
       return out;
     }
     if (frame.pressed & btn::kR) {
@@ -516,8 +552,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
   // Backlog mode
   if (mode == SceneMode::Backlog) {
     if ((frame.pressed & btn::kX) ||
-        (touchJustUp && Layout::kLastBattle.contains(upX, upY) &&
-         Layout::kLastBattle.contains(touchDownX_, touchDownY_))) {
+        (touchJustUp && press_.is(Control::History))) {
       out.kind = IntentKind::ToggleReport;
       out.confirm = touchJustUp;
       return out;
@@ -543,8 +578,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       out.dir = upY > touchDownY_ ? 3 : 0;
       return out;
     }
-    if (touchJustUp && ViewportTransform::kFooterRect.contains(upX, upY) &&
-        ViewportTransform::kFooterRect.contains(touchDownX_, touchDownY_)) {
+    if (touchJustUp && press_.is(Control::Back)) {
       out.kind = IntentKind::BacklogClose;
       return out;
     }
@@ -555,12 +589,12 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
   if (mode == SceneMode::Menu || mode == SceneMode::SaveLoad ||
       mode == SceneMode::Gallery || mode == SceneMode::Title ||
       mode == SceneMode::Credits || mode == SceneMode::Shop) {
-    if (frame.pressed & btn::kA) {
-      out.kind = IntentKind::MenuConfirm;
-      return out;
-    }
     if (frame.pressed & btn::kB) {
       out.kind = IntentKind::MenuCancel;
+      return out;
+    }
+    if (frame.pressed & btn::kA) {
+      out.kind = IntentKind::MenuConfirm;
       return out;
     }
     int d = pressedDir(frame.pressed);
@@ -587,7 +621,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
           out.value = press_.index;
         } else {
           out.kind = IntentKind::MenuNavigate;
-          out.dir = 2;
+          out.dir = mode == SceneMode::Shop && press_.index == 1 ? 1 : 2;
         }
       } else if (press_.control == Control::Accept) {
         out.kind = IntentKind::MenuConfirm;
@@ -621,6 +655,10 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
 
   // Choice wait (R never penetrates choices!)
   if (vm.wait == Wait::Choice) {
+    if ((frame.pressed & btn::kY) || (touchJustUp && press_.is(Control::History))) {
+      out.kind = IntentKind::OpenBacklog;
+      return out;
+    }
     if (frame.pressed & btn::kB) {
       out.kind = IntentKind::VmStep;
       out.cancel = true;
@@ -693,16 +731,40 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       return out;
     }
     if (vm.fight.actorIdx >= vm.w.party.size()) {
-      resetBattleSelection();
-      if ((frame.pressed & btn::kA) || (touchJustUp && press_.is(Control::Command, 4))) {
+      const bool allowed = vm.fight.escape && vm.fight.plans.empty();
+      const bool focused = allowed && commandFocus_ == 3;
+      if (selectingSkill_ || selectingItem_ || selectingTarget_)
+        resetBattleSelection();
+      commandFocus_ = focused ? 3 : 4;
+      if (allowed && pressedDir(frame.pressed) >= 0) {
+        commandFocus_ = focused ? 4 : 3;
+        out.kind = IntentKind::BattleNavigate;
+        return out;
+      }
+      if (allowed && touchJustUp && press_.is(Control::Command, 3) && armedCommand_ != 3) {
+        armedCommand_ = commandFocus_ = 3;
+        out.kind = IntentKind::BattleNavigate;
+        return out;
+      }
+      const bool escape = allowed && ((touchJustUp && press_.is(Control::Command, 3)) ||
+                                      (focused && (frame.pressed & btn::kA)));
+      if (escape || (frame.pressed & btn::kA) || (touchJustUp && press_.is(Control::Command, 4))) {
         out.kind = IntentKind::BattleCommit;
-        out.choice = 0;
-        out.confirm = true;
+        out.choice = escape ? 2 : 0;
+        out.confirm = !escape;
+        resetBattleSelection();
       }
       return out;
     }
     if (touchJustUp && press_.is(Control::Back))
       frame.pressed |= btn::kB;
+    if ((frame.pressed & btn::kB) && !selectingSkill_ && !selectingItem_ &&
+        !selectingTarget_ && !vm.fight.plans.empty()) {
+      out.kind = IntentKind::BattleCommit;
+      out.cancel = true;
+      resetBattleSelection();
+      return out;
+    }
     if (frame.pressed)
       armedEnemy_ = -1;
     auto targetCount = [&] {
@@ -765,6 +827,8 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       }
       if (chosenIdx >= 0 && chosenIdx < int(list.size())) {
         // Focus even an unaffordable spell so the footer explains why it cannot be used.
+        if (skillItemFocus_ != chosenIdx)
+          armedRow_ = -1;
         skillItemFocus_ = chosenIdx;
         if (selectingSkill_ && vm.w.actors.at(vm.w.party[vm.fight.actorIdx]).values[3] <
                                    vm.skillSpCost(list[chosenIdx])) {
@@ -789,6 +853,11 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
           }
           selectingSkill_ = selectingItem_ = false;
           beginTarget(first);
+          return out;
+        }
+        if (touchJustUp && armedRow_ != selectedSkillOrItemId_) {
+          armedRow_ = selectedSkillOrItemId_;
+          out.kind = IntentKind::BattleNavigate;
           return out;
         }
         selectingSkill_ = selectingItem_ = false;
@@ -941,6 +1010,14 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       }
       if (touchJustUp && press_.control == Control::Command) {
         commandFocus_ = press_.index;
+        if (armedCommand_ != commandFocus_ &&
+            (commandFocus_ == 2 || commandFocus_ == 3 ||
+             (commandFocus_ == 0 && vm.battleScope(0, 0) == 1))) {
+          armedCommand_ = commandFocus_;
+          out.kind = IntentKind::BattleNavigate;
+          return out;
+        }
+        armedCommand_ = -1;
         activateCmd(commandFocus_);
       }
       return out;
@@ -1021,7 +1098,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
     // Touch handling in Explore / Expanded Map
     if (touchJustUp) {
       if (!mapExpanded) {
-        if (press_.is(Control::Party) && vm.w.canMenu) {
+        if (press_.control == Control::Party && vm.w.canMenu) {
           out.kind = IntentKind::OpenHandbookTab;
           out.value = 3;
         } else if (press_.is(Control::Entry, 3)) {
@@ -1030,7 +1107,7 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
         } else if (press_.is(Control::Entry, 5)) {
           out.kind = IntentKind::OpenBacklog;
         } else if (press_.control == Control::Entry && vm.w.canMenu) {
-          out.kind = IntentKind::OpenHandbookTab;
+          out.kind = press_.index == 6 ? IntentKind::OpenMainMenu : IntentKind::OpenHandbookTab;
           out.value = press_.index;
         }
         return out;
@@ -1048,12 +1125,9 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
           out.kind = IntentKind::EnterAnnotation;
           return out;
         }
-        auto [mw, mh] = vm.mapDimensions();
         int tx = -1, ty = -1, startX = -1, startY = -1;
-        if (ViewportTransform::bottomTouchToWorldTile(
-                upX, upY, mw, mh, vm.w.x, vm.w.y, tx, ty) &&
-            ViewportTransform::bottomTouchToWorldTile(
-                touchDownX_, touchDownY_, mw, mh, vm.w.x, vm.w.y, startX, startY) &&
+        if (Layout::bottomTouchToWorldTile(upX, upY, Layout::mapBounds(vm), tx, ty) &&
+            Layout::bottomTouchToWorldTile(touchDownX_, touchDownY_, touchDownBounds_, startX, startY) &&
             startX == tx && startY == ty) {
           if (hasPendingTile_ && pendingTileX_ == tx && pendingTileY_ == ty &&
               queuedDirs_.empty() &&
@@ -1074,8 +1148,13 @@ Intent InputRouter::route(const InputFrame &raw, const VM &vm, SceneMode mode,
       }
     }
 
-    if (!queuedDirs_.empty()) {
+    if (!queuedDirs_.empty() && vm.show.walk.left <= 1) {
       int nextDir = queuedDirs_.front();
+      if (!(finalBlockedStep_ && queuedDirs_.size() == 1) &&
+          !vm.isTilePassable(vm.w.x, vm.w.y, nextDir)) {
+        clearMapQueue();
+        return out;
+      }
       queuedDirs_.pop_front();
       out.kind = IntentKind::VmStep;
       out.dir = nextDir;

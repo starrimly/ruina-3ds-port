@@ -23,6 +23,7 @@ struct DiagOverlayInfo {
   size_t fontBytes = 0;
   size_t fontBudget = 0;
   size_t fontPages = 0;
+  unsigned p50 = 0, p95 = 0, p99 = 0, transition = 0, heap = 0, linear = 0;
   float fps = 60.0f;
 };
 
@@ -62,7 +63,8 @@ class Renderer3DS {
 
   // Original RM2k world & skin primitives
   void drawTileFromChipset(const TexEntry *cs, uint16_t tileId, uint32_t tick, float x, float y,
-                           float scale, float depth);
+                           float scale, float depth, float alpha = 1.f);
+  void drawEventLayer(const ruina::pres::SceneView &sv, float origin, uint8_t layer, float depth);
   void drawCharSprite(const std::string &name, int charIdx, uint8_t dir, uint8_t pat,
                       bool translucent, float x, float y, float scale, float depth, int opacity = 255);
   void drawFacePortrait(const ruina::pres::FaceView &face, float x, float y, float size,

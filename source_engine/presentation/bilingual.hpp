@@ -2,6 +2,7 @@
 #include "archive.hpp"
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -25,20 +26,22 @@ inline Language cycleLanguage(Language lang) {
 struct BilingualEntry {
   U recordId = 0;
   TranslationStatus status = TranslationStatus::Missing;
-  std::string ja;
-  std::string zh;
+  Bytes ja;
+  Bytes zh;
 };
 
 class BilingualStore {
+  std::shared_ptr<const std::string> backing_;
   std::vector<BilingualEntry> entries_;
   std::unordered_map<U, size_t> byId_;
-  std::unordered_map<std::string, size_t> byJa_;
+  std::unordered_map<Bytes, size_t> byJa_;
 
 public:
   BilingualStore() = default;
   BilingualStore(Bytes stringsBin, Bytes identity);
 
   void load(Bytes stringsBin, Bytes identity);
+  void loadOwned(std::string data, Bytes identity);
   bool empty() const { return entries_.empty(); }
   size_t size() const { return entries_.size(); }
 

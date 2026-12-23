@@ -61,6 +61,11 @@ void auditAudio(const std::string &root, Bytes identity) {
     auto file = dir + index.substr(pos + keyLen, fileLen);
     pos += keyLen + fileLen;
     auto bytes = readFile(file);
+    if (half(bytes,8) == 2) {
+      check(half(bytes,10)==24 && word(bytes,12)<expectedFrames &&
+            word(bytes,16)==expectedFrames && word(bytes,20)<=1, "loop header");
+      bytes.erase(0,24);
+    }
     Archive track(bytes, "RUINAUD", identity);
     U frames = 0, next = 1;
     bool adaptive = false;
@@ -115,7 +120,10 @@ void auditAudio(const std::string &root, Bytes identity) {
       std::cout << "Switch: " << frames << " frames, positive peak " << *peak << "\n";
     }
   }
-  check(pos == index.size() && music == 106 && sounds == 199 && longSounds == 15,
+  // The inspection corpus includes 19 files absent from the runtime index.
+  const bool runtime = count == 286;
+  check(pos == index.size() && music == (runtime ? 104u : 106u) &&
+            sounds == (runtime ? 182u : 199u) && longSounds == 15,
         "1.21 audio corpus mismatch");
   // PC development trees can contain the old R27 archive. Never mix
   // legacy and adaptive encodings in the same tested package.

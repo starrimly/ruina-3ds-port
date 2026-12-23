@@ -81,6 +81,8 @@ public:
 
 private:
   MessageSegment segment_;
+  size_t visibleJa_ = 0, visibleZh_ = 0;
+  std::vector<ControlAnchor> advance(size_t budget, bool fast);
   Language activeLang_ = Language::Zh;
 
   static size_t countUtf8Codepoints(const std::string &s);

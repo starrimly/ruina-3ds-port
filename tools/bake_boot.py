@@ -251,12 +251,14 @@ def build():
                 cdir = int(page.findtext("character_direction") or 2)
                 cpat = int(page.findtext("character_pattern") or 1)
                 trans = 1 if page.findtext("translucent") == "T" else 0
-                if pg_pid or cname:
-                    page_visuals.extend(
-                        struct.pack("<IIBBBBi", ev_id, pg_pid, cdir, cpat, trans, 0, cidx)
-                        + _pack_str(cname)
-                    )
-                    page_visual_count += 1
+                animation = int(page.findtext("animation_type") or 0)
+                # Keep one visual per grid row, including blanks. Multiple pages
+                # of the same event can share script ID 0 but show different tiles.
+                page_visuals.extend(
+                    struct.pack("<IIBBBBi", ev_id, pg_pid, cdir, cpat, trans, animation, cidx)
+                    + _pack_str(cname)
+                )
+                page_visual_count += 1
 
         out[60000 + map_id] = bytes(grid)
         call_rows = bytearray()

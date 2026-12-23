@@ -13,10 +13,11 @@
 
 using Result = int;
 using Thread = void *;
-using LightLock = int;
-inline void LightLock_Init(int *l) { *l = 0; }
-inline void LightLock_Lock(int *l) { assert(!*l); *l = 1; }
-inline void LightLock_Unlock(int *l) { assert(*l); *l = 0; }
+#include <mutex>
+using LightLock = std::mutex;
+inline void LightLock_Init(LightLock *) {}
+inline void LightLock_Lock(LightLock *l) { l->lock(); }
+inline void LightLock_Unlock(LightLock *l) { l->unlock(); }
 inline Thread threadCreate(void (*)(void *), void *, int, int, int, bool) { return nullptr; }
 inline void threadFree(Thread) {}
 inline void threadJoin(Thread, uint64_t) {}
@@ -133,7 +134,11 @@ inline Device output;
 inline uint64_t svcGetSystemTick() { return sink::output.frames.size() * SYSCLOCK_ARM11 / sink::rate; }
 inline Result ndspInit() { return sink::output.dsp ? 0 : -1; }
 inline void ndspExit() {}
-inline Result csndInit() { return 0; }
+inline bool csndAvailable = true;
+inline bool dmaBusy = false;
+inline unsigned ndspChnGetSamplePos(int c) { return unsigned(sink::output.voices.at(c).position); }
+inline bool ndspChnIsPlaying(int c) { return dmaBusy || !sink::output.voices.at(c).queued.empty(); }
+inline Result csndInit() { return csndAvailable ? 0 : -1; }
 inline void csndExit() { sink::output.clear(0); }
 inline void *linearAlloc(size_t n) {
   auto *raw = static_cast<uint8_t *>(std::malloc(n + 64));

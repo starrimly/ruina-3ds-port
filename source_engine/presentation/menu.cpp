@@ -73,19 +73,68 @@ std::string resolveSkillLabel(const VM &vm, const BilingualStore &store,
 
 } // namespace
 
-void MenuController::rememberScenery(const SceneView &view) {
-  // Only record fully visible, foreground illustrations on a settled story page.
-  // Exclude masks, animations, map labels and every unrevealed asset.
-  if ((view.mode != SceneMode::Message && view.mode != SceneMode::Choice) ||
-      view.screenFaded || view.activePictures.empty())
-    return;
-  const auto &p = view.activePictures.back();
-  if (p.name.rfind("風景・", 0) || p.topTrans || p.magnify != 100 ||
-      p.x < 0 || p.x >= 320 || p.y < 0 || p.y >= 240)
-    return;
-  if (std::none_of(scenery_.begin(), scenery_.end(),
-                   [&](const auto &s) { return s.first == p.name; }))
-    scenery_.emplace_back(p.name, view.mapId);
+namespace {
+bool sceneryName(const std::string &name) {
+  return name.size() <= 128 && name.rfind("風景・", 0) == 0 &&
+         name.find_first_of("/\\:", 0) == std::string::npos && name.find(char(0)) == std::string::npos;
+}
+}
+
+bool MenuController::rememberScenery(const SceneView &view) {
+  if (view.screenFaded)
+    return false;
+  const auto before = scenery_.size();
+  for (const auto &p : view.activePictures) {
+    if (!sceneryName(p.name) || p.topTrans >= 100 || p.magnify <= 0 ||
+        p.x < 0 || p.x >= 320 || p.y < 0 || p.y >= 240)
+      continue;
+    if (scenery_.size() < 512 && std::none_of(scenery_.begin(), scenery_.end(),
+                     [&](const auto &s) { return s.first == p.name; }))
+      scenery_.emplace_back(p.name, view.mapId);
+  }
+  return before != scenery_.size();
+}
+
+std::string MenuController::galleryData() const {
+  std::string data = "RUINGAL1";
+  auto append = [&](U value) {
+    for (int shift = 0; shift < 32; shift += 8)
+      data.push_back(char(value >> shift));
+  };
+  for (const auto &entry : scenery_) {
+    append(entry.second);
+    data.push_back(char(entry.first.size()));
+    data += entry.first;
+  }
+  append(crc(data));
+  return data;
+}
+
+bool MenuController::mergeGallery(Bytes data) {
+  if (data.size() < 12 || data.size() > 12 + 512 * 133 || data.substr(0, 8) != "RUINGAL1")
+    return false;
+  const auto end = data.size() - 4;
+  if (word(data, end) != crc(data.substr(0, end)))
+    return false;
+  auto merged = scenery_;
+  for (size_t at = 8; at < end;) {
+    if (end - at < 5)
+      return false;
+    const U map = word(data, at), size = uint8_t(data[at + 4]);
+    at += 5;
+    if (map > 9999 || size > end - at)
+      return false;
+    std::string name(data.substr(at, size));
+    if (!sceneryName(name))
+      return false;
+    if (std::none_of(merged.begin(), merged.end(), [&](const auto &e) { return e.first == name; }))
+      merged.emplace_back(name, map);
+    if (merged.size() > 512)
+      return false;
+    at += size;
+  }
+  scenery_.swap(merged);
+  return true;
 }
 
 void MenuController::refreshSlotSummaries(SlotFiles *slots, const VM &vm, int onlySlot) {
@@ -107,6 +156,7 @@ void MenuController::refreshSlotSummaries(SlotFiles *slots, const VM &vm, int on
             sum.generation = info.generation;
             sum.playSeconds = info.playSeconds;
             sum.mapId = info.mapId;
+            sum.leader = info.leader;
             sum.gold = int(info.gold);
             sum.modified = slots->modifiedTime(s, info.generation);
           }
@@ -210,7 +260,10 @@ std::vector<int> MenuController::validIdsFor(const VM &vm,
     break;
   case TabCategory::Settings:
     // 0:Language, 1:FontFamily, 2:FontSize, 3:StereoTier, 4:PureMode, 5:TopScreen
-    ids = {0, 1, 2, 3, 4, 5};
+    ids = {0, 1, 2};
+    if (stereoAvailable_)
+      ids.push_back(3);
+    ids.insert(ids.end(), {4, 5});
     break;
   case TabCategory::Gallery:
     for (size_t i = 0; i < scenery_.size(); ++i)
@@ -231,6 +284,7 @@ void MenuController::restoreFocus(const VM &vm, U generation, TabCategory cat) {
   auto valid = validIdsFor(vm, cat);
   TabState st = tabMemory_.restore(generation, cat, valid, maxTabsFor(cat));
   tabIndex_ = st.tabIndex;
+  scrollAnchor_ = st.scrollAnchor;
   if (cat == TabCategory::SaveLoad && (returnToTitle_ || !vm.w.canSave))
     tabIndex_ = 1;
   if (valid.empty()) {
@@ -242,13 +296,16 @@ void MenuController::restoreFocus(const VM &vm, U generation, TabCategory cat) {
 }
 
 void MenuController::saveFocus(const VM &vm, U generation) {
+  if (returnToTitle_)
+    return;
   if (equipSlot_ >= 0 || targetAction_ >= 0)
     return;
   auto valid = validIdsFor(vm, category_);
   int fid = (focusIndex_ >= 0 && focusIndex_ < int(valid.size()))
                 ? valid[focusIndex_]
                 : 0;
-  tabMemory_.save(generation, category_, tabIndex_, focusIndex_, fid);
+  tabMemory_.save(generation, category_, tabIndex_,
+                  ViewportTransform::listStart(focusIndex_, int(valid.size()), ViewportTransform::kMenuRows, scrollAnchor_), fid);
 }
 
 void MenuController::open(const VM &vm, U generation, TabCategory cat,
@@ -273,10 +330,11 @@ void MenuController::open(const VM &vm, U generation, TabCategory cat,
   }
 }
 
-void MenuController::close(const VM &vm, U generation) {
+void MenuController::close(const VM &vm, U generation, bool remember) {
   if (!open_)
     return;
-  saveFocus(vm, generation);
+  if (remember)
+    saveFocus(vm, generation);
   open_ = false;
   subMenuMode_ = false;
   returnToTitle_ = false;
@@ -324,7 +382,11 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
     return res;
   }
 
-  if (intent.kind == IntentKind::MenuNavigate) {
+  const bool adjustSetting = category_ == TabCategory::Settings &&
+      intent.kind == IntentKind::MenuNavigate && intent.value < 0 &&
+      (intent.dir == 1 || intent.dir == 2);
+  if (intent.kind == IntentKind::MenuNavigate && !adjustSetting) {
+    scrollAnchor_ = -1;
     awaitingConfirm_ = false;
     if (intent.value >= 0 && intent.value < int(valid.size())) {
       focusIndex_ = intent.value;
@@ -340,11 +402,6 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
             (focusIndex_ + delta + int(valid.size())) % int(valid.size());
       }
     } else if (intent.dir == 1 || intent.dir == 2) {
-      if (category_ == TabCategory::Settings && focusIndex_ == 5) {
-        prefs.cycleScreen(caps, intent.dir == 1 ? -1 : 1);
-        res.stateChanged = true;
-        return res;
-      }
       if (equipSlot_ >= 0 || targetAction_ >= 0)
         return res;
       if ((category_ == TabCategory::Equip || category_ == TabCategory::Skills) &&
@@ -376,7 +433,7 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
     return res;
   }
 
-  if (intent.kind != IntentKind::MenuConfirm || intent.value >= int(valid.size()))
+  if ((!adjustSetting && intent.kind != IntentKind::MenuConfirm) || intent.value >= int(valid.size()))
     return res;
 
   if (intent.value >= 0 && intent.value < int(valid.size())) {
@@ -469,7 +526,7 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
       break;
     }
     const auto &slot = slotSummaries_[focusedId];
-    if ((isSaveMode && slot.damaged) || (!isSaveMode && !slot.exists)) {
+    if (!isSaveMode && !slot.exists) {
       awaitingConfirm_ = false;
       return res;
     }
@@ -493,10 +550,11 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
     break;
   }
   case TabCategory::Settings: {
+    const bool reverse = adjustSetting && intent.dir == 1;
     res.stateChanged = true;
     switch (focusedId) {
     case 0:
-      prefs.language = cycleLanguage(prefs.language);
+      prefs.language = cycleLanguage(reverse ? cycleLanguage(prefs.language) : prefs.language);
       break;
     case 1:
       prefs.fontFamily = (prefs.fontFamily == FontFamily::Sans)
@@ -504,22 +562,21 @@ MenuActionResult MenuController::handleIntent(const Intent &intent, VM &vm,
                              : FontFamily::Sans;
       break;
     case 2:
-      prefs.fontSize =
-          (prefs.fontSize == 12) ? 14 : (prefs.fontSize == 14 ? 16 : 12);
+      prefs.fontSize = 12 + (prefs.fontSize - 12 + (reverse ? 4 : 2)) % 6;
       break;
     case 3:
       if (!caps.supportsStereo3D) {
         prefs.stereoTier = StereoTier::Off;
       } else {
         prefs.stereoTier = static_cast<StereoTier>(
-            (static_cast<uint8_t>(prefs.stereoTier) + 1) % 4);
+            (static_cast<uint8_t>(prefs.stereoTier) + (reverse ? 3 : 1)) % 4);
       }
       break;
     case 4:
       prefs.pureMode = !prefs.pureMode;
       break;
     case 5:
-      prefs.cycleScreen(caps);
+      prefs.cycleScreen(caps, reverse ? -1 : 1);
       break;
     }
     saveFocus(vm, generation);
@@ -542,6 +599,7 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
   mv.category = category_;
   mv.tabIndex = tabIndex_;
   mv.focusIndex = focusIndex_;
+  mv.scrollAnchor = scrollAnchor_;
   mv.awaitingConfirm = awaitingConfirm_;
   if (!open_)
     return mv;
@@ -675,7 +733,7 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
         mv.header += zhOr("  将卸下", "  外す") + slotName(other);
     }
     mv.hasGearStats = true;
-    const char *stats[]{"ATK ", "DEF ", "SPI ", "AGI "};
+    const char *stats[]{"攻 ", "防 ", "魔 ", "速 "};
     for (int i = 0; i < 4; ++i) {
       if (i) mv.detail += i == 2 ? "\n" : "     ";
       int before = vm.actorEffectiveStat(member_, i + 6);
@@ -719,10 +777,10 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
       std::string t = vm.actorTitle(id);
       if (!t.empty())
         t = store.resolveLabel(t, prefs.language) + "  ";
-      mv.detail = t + "ATK:" + std::to_string(vm.actorEffectiveStat(id, 6)) +
-                  " DEF:" + std::to_string(vm.actorEffectiveStat(id, 7)) +
-                  " SPI:" + std::to_string(vm.actorEffectiveStat(id, 8)) +
-                  " AGI:" + std::to_string(vm.actorEffectiveStat(id, 9));
+      mv.detail = t + "攻:" + std::to_string(vm.actorEffectiveStat(id, 6)) +
+                  " 防:" + std::to_string(vm.actorEffectiveStat(id, 7)) +
+                  " 魔:" + std::to_string(vm.actorEffectiveStat(id, 8)) +
+                  " 速:" + std::to_string(vm.actorEffectiveStat(id, 9));
     }
     break;
   }
@@ -736,7 +794,7 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
       auto &entry = mv.archive[s];
       std::string label = sum.isQuick ? zhOr("快速", "クイック") : "0" + std::to_string(s + 1);
       entry.damaged = sum.damaged;
-      bool enabled = isSaveMode ? (mv.saveOnly || vm.w.canSave) && !sum.damaged : sum.exists;
+      bool enabled = isSaveMode ? (mv.saveOnly || vm.w.canSave) : sum.exists;
       if (sum.exists) {
         entry.duration = formatPlayTime(sum.playSeconds);
         entry.place = resolveMapDisplayName(vm, store, sum.mapId, prefs.language);
@@ -749,7 +807,8 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
       if (s != focusIndex_)
         continue;
       if (sum.damaged) {
-        mv.detail = sum.exists ? zhOr("仅可读取完好存档", "正常な記録のみ読込可")
+        mv.detail = isSaveMode ? zhOr("该槽存在损坏记录，保存将修复并覆盖", "破損した記録を修復して上書きします")
+                   : sum.exists ? zhOr("仅可读取完好存档", "正常な記録のみ読込可")
                                : zhOr("存档校验失败", "データ異常");
       } else if (sum.exists) {
         std::time_t time = std::time_t(sum.modified);
@@ -767,12 +826,14 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
       }
       if (awaitingConfirm_)
         mv.confirmPrompt = !isSaveMode ? zhOr("读取", "ロード")
+                           : sum.damaged ? zhOr("修复", "修復")
                            : sum.exists ? zhOr("覆盖", "上書き") : zhOr("保存", "セーブ");
     }
     break;
   }
   case TabCategory::Settings: {
     mv.header = zhOr("显示", "表示設定");
+    mv.switchHint = "←→  " + zhOr("切换", "切替");
     std::string langStr = prefs.language == Language::Zh   ? "中文"
                           : prefs.language == Language::Ja ? "日本語"
                                                            : "中日对照";
@@ -788,21 +849,26 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
                         : zhOr("标准", "標準");
     std::string pureStr = prefs.pureMode ? zhOr("开启", "ON") : zhOr("关闭", "OFF");
     mv.items = {
-        {0, zhOr("语言: ", "言語: ") + langStr, "", true, focusIndex_ == 0},
-        {1, zhOr("字体: ", "フォント: ") + famStr, "", true, focusIndex_ == 1},
-        {2, zhOr("字号: ", "サイズ: ") + std::to_string(prefs.fontSize) + "px",
+        {0, zhOr("语言", "言語") + "  " + langStr, "", true, focusIndex_ == 0},
+        {1, zhOr("字体", "フォント") + "  " + famStr, "", true, focusIndex_ == 1},
+        {2, zhOr("字号", "サイズ") + "  " + std::to_string(prefs.fontSize) + "px",
          "", true, focusIndex_ == 2},
-        {3, zhOr("立体景深: ", "3D深度: ") + tierStr,
+        {3, zhOr("立体景深", "3D深度") + "  " + tierStr,
          caps.supportsStereo3D ? "" : zhOr("2DS机型无裸眼3D", "2DSは立体視非対応"),
          caps.supportsStereo3D, focusIndex_ == 3},
-        {4, zhOr("纯净模式: ", "純正表示: ") + pureStr, "", true, focusIndex_ == 4},
+        {4, zhOr("纯净模式", "純正表示") + "  " + pureStr, "", true, focusIndex_ == 4},
         {5, zhOr("上屏", "上画面") + "  " + modeName, "",
          caps.supportsWide || caps.supportsStereo3D, focusIndex_ == 5,
          screen == TopScreen::Wide ? "800x240" : "400x240"},
     };
+    if (!caps.supportsStereo3D) {
+      mv.items.erase(mv.items.begin() + 3);
+      for (int i = 0; i < int(mv.items.size()); ++i)
+        mv.items[i].selected = focusIndex_ == i;
+    }
     mv.detail = prefs.language == Language::Bilingual ? "「廃都」/「废都」 1234 G"
         : zhOr("「废都物语」  1234 G", "「廃都物語」  1234 G");
-    if (focusIndex_ == 5)
+    if (focusIndex_ == (caps.supportsStereo3D ? 5 : 4))
       mv.detail = !caps.supportsWide && !caps.supportsStereo3D
           ? zhOr("此机型仅支持标准显示", "標準表示のみ対応")
           : screen == TopScreen::Wide
@@ -826,7 +892,7 @@ MenuView MenuController::buildView(const VM &vm, const BilingualStore &store,
       if (int(i) == focusIndex_)
         mv.previewPicture = name;
     }
-    mv.detail = zhOr("收录本次游玩中见过的风景。", "今回の旅で見た風景を振り返ります。");
+    mv.detail = zhOr("收录旅途中见过的风景。", "旅で見た風景を振り返ります。");
     break;
   }
   return mv;
@@ -875,8 +941,17 @@ MenuView MenuController::buildTitleView(int focusIdx, const UserPreferences &pre
         {"语言与显示设置", "言語と表示の設定"},
         {"原作与移植", "原作と移植"},
     };
-    const auto &hint = hints[mv.focusIndex == 1 && continueSlot() < 0 ? 2 : mv.focusIndex];
-    mv.detail = bi(prefs.language, hint[0], hint[1]);
+    const int latest = mv.focusIndex == 1 ? continueSlot() : -1;
+    if (latest >= 0) {
+      const auto &slot = slotSummaries_[latest];
+      const auto tag = slot.isQuick ? bi(prefs.language, "快速", "クイック")
+                                    : "0" + std::to_string(latest + 1);
+      mv.detail = tag + "    " + formatPlayTime(slot.playSeconds) + "    " +
+                  std::to_string(slot.gold) + " G";
+    } else {
+      const auto &hint = hints[mv.focusIndex == 1 ? 2 : mv.focusIndex];
+      mv.detail = bi(prefs.language, hint[0], hint[1]);
+    }
   }
   return mv;
 }
@@ -901,6 +976,15 @@ MenuView MenuController::buildCreditsView(const UserPreferences &prefs) {
   return mv;
 }
 
+// Never offer to remove stock for proceeds the wallet would silently discard.
+// The original permits base-price-one sales for zero, so keep those available.
+int MenuController::saleLimit(const VM &vm, int id) {
+  if (!vm.canSell(id)) return 0;
+  const int unit = vm.itemPrice(id) / 2;
+  const int count = vm.w.items[id];
+  return unit ? std::min(count, std::max(0, 999999 - int(vm.w.gold)) / unit) : count;
+}
+
 MenuView MenuController::buildShopView(const VM &vm, const BilingualStore &store,
                                        const UserPreferences &prefs, int shopTab,
                                        int focusIdx, bool awaitingConfirm) {
@@ -919,7 +1003,7 @@ MenuView MenuController::buildShopView(const VM &vm, const BilingualStore &store
 
   mv.header = shopTab == 0 ? bi(prefs.language, "买入", "購入")
                            : bi(prefs.language, "卖出", "売却");
-  if (canBuy && canSell)
+  if (canBuy && canSell && !awaitingConfirm)
     mv.switchHint = "←→  " + (shopTab == 0 ? bi(prefs.language, "卖出", "売却")
                                            : bi(prefs.language, "买入", "購入"));
   if (shopTab == 0) {
@@ -941,10 +1025,12 @@ MenuView MenuController::buildShopView(const VM &vm, const BilingualStore &store
         continue;
       int sellPrice = vm.itemPrice(id) / 2;
       std::string nm = resolveItemLabel(vm, store, id, prefs.language);
-      const bool allowed = vm.canSell(id);
-      const auto reason = allowed ? "" : bi(prefs.language, "不可出售", "売却不可");
+      const bool allowed = saleLimit(vm, id) > 0;
+      const auto reason = allowed ? "" : vm.canSell(id)
+          ? bi(prefs.language, "金币上限", "所持金上限")
+          : bi(prefs.language, "不可出售", "売却不可");
       mv.items.push_back({id, nm, reason, allowed, idx == focusIdx,
-                          (allowed ? "+" + std::to_string(sellPrice) + " G" : reason) +
+                          (vm.canSell(id) ? "+" + std::to_string(sellPrice) + " G" : reason) +
                           "   × " + std::to_string(vm.w.items[id])});
       ++idx;
     }

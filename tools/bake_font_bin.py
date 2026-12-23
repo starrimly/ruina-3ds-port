@@ -6,6 +6,8 @@ from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
+import os
+import shutil
 import re
 import struct
 import subprocess
@@ -19,20 +21,19 @@ from content import pack, unpack
 BASE = Path("work/bake")
 OUT = BASE / "font"
 STAGE = BASE / "font_stage"
-DOCKER = "C:/Program Files/Docker/Docker/resources/bin/docker.exe"
+DOCKER = os.getenv("RUINA_DOCKER") or shutil.which("docker") or str(
+    Path(os.getenv("ProgramFiles", ".")) / "Docker/Docker/resources/bin/docker.exe")
 
 SANS_PATHS = [
-    Path("C:/Windows/Fonts/NotoSansSC-VF.ttf"),
-    Path("work/fonts/NotoSansSC-VF.ttf"),
+    Path(os.getenv("RUINA_FONTS", Path(os.getenv("WINDIR", ".")) / "Fonts")) / "NotoSansSC-VF.ttf",
 ]
 SERIF_PATHS = [
-    Path("C:/Windows/Fonts/NotoSerifSC-VF.ttf"),
-    Path("work/fonts/NotoSerifSC-VF.ttf"),
+    Path(os.getenv("RUINA_FONTS", Path(os.getenv("WINDIR", ".")) / "Fonts")) / "NotoSerifSC-VF.ttf",
 ]
 FALLBACK_FONTS = [
-    Path("C:/Windows/Fonts/YuGothM.ttc"),
-    Path("C:/Windows/Fonts/msgothic.ttc"),
-    Path("C:/Windows/Fonts/msyh.ttc"),
+    Path(os.getenv("RUINA_FONTS", Path(os.getenv("WINDIR", ".")) / "Fonts")) / "YuGothM.ttc",
+    Path(os.getenv("RUINA_FONTS", Path(os.getenv("WINDIR", ".")) / "Fonts")) / "msgothic.ttc",
+    Path(os.getenv("RUINA_FONTS", Path(os.getenv("WINDIR", ".")) / "Fonts")) / "msyh.ttc",
 ]
 
 SIZES = [12, 14, 16]

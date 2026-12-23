@@ -10,15 +10,15 @@
   <img alt="3DS and 2DS" src="https://img.shields.io/badge/Nintendo-3DS_%2F_2DS-923F35?style=flat-square">
   <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B17-libctru_%2B_Citro2D-415D62?style=flat-square">
   <img alt="Japanese and Chinese" src="https://img.shields.io/badge/Text-JA_%2F_ZH_%2F_Dual-896439?style=flat-square">
-  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v1.0"><img alt="v1.0" src="https://img.shields.io/badge/Release-v1.0-C9A765?style=flat-square"></a>
+  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0"><img alt="v2.0" src="https://img.shields.io/badge/Release-v2.0-C9A765?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT code" src="https://img.shields.io/badge/Code-MIT-4B6449?style=flat-square"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
 <p align="center">
-  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v1.0">下载 v1.0</a> ·
-  <a href="docs/RELEASE_v1.0.md">版本说明</a> ·
+  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0">下载 v2.0</a> ·
+  <a href="docs/RELEASE_v2.0.md">版本说明</a> ·
   <a href="docs/BUILD.md">自备素材构建</a> ·
   <a href="translations/README.md">中文译文</a> ·
   <a href="https://www.freem.ne.jp/win/game/2037">原作发布页</a>
@@ -34,9 +34,9 @@
 
 ## 第一次出发
 
-在 [v1.0 下载页](https://github.com/starrimly/ruina-3ds-port/releases/tag/v1.0) 取 `ruina-3ds-v1.0.cia`。请在已经支持安装自制软件的掌机上使用。把文件放到 SD 卡的 `/cias/`，用现有的安装工具安装，回到 HOME 菜单选中图标。浮城出现时会响起一小段《雾城初晓》。
+在 [v2.0 下载页](https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0) 取 `ruina-3ds-v2.0.cia`。请在已经支持安装自制软件的掌机上使用。把文件放到 SD 卡的 `/cias/`，用现有的安装工具安装，回到 HOME 菜单选中图标。浮城出现时会响起一小段《雾城初晓》。
 
-从测试版升级前，先备份整份 `/ruina3ds/`。游戏有六个存档槽，建议第一次存到空槽，重新读档确认队伍、地点和地图批注。新版本的改名档和事件档可能无法在旧版中读回。
+升级前，先备份整份 `/ruina3ds/`。游戏有六个存档槽，建议第一次存到空槽，重新读档确认队伍、地点和地图批注。新版本的改名档和事件档可能无法在旧版中读回。
 
 | 想做的事 | 操作 |
 | --- | --- |
@@ -63,7 +63,7 @@
 
 ![队伍状态、战斗命令和选敌](docs/assets/combat.png)
 
-*封面取自宣传片《灯亮以后》。以上为开发期间的模拟器画面，个别文字和按钮位置与 v1.0 有差异。*
+*封面取自宣传片《灯亮以后》。以上为开发期间的模拟器画面，个别文字和按钮位置与 v2.0 有差异。*
 
 ## 上屏怎么选
 
@@ -77,7 +77,7 @@
 
 ## 版本与校对
 
-骑士、盗贼、贤者和神殿四种出身均以固定种子跑通不刷级路线，合计 495 次遭遇、2,436 回合，包含通关存档读回。自动回放使用预先选定的行动和谜题答案。长时间实机运行、不同机型的立体舒适度、HOME 扬声器听感和中文逐句校对仍需验证。
+v1.0 中，骑士、盗贼、贤者和神殿四种出身均以固定种子跑通不刷级路线，合计 495 次遭遇、2,436 回合，包含通关存档读回。自动回放使用预先选定的行动和谜题答案。长时间实机运行、不同机型的立体舒适度、HOME 扬声器听感和中文逐句校对仍需验证。
 
 [中文译文](translations/README.md)按事件编号公开。报错请写明游戏版本、机型、出身、地点、同行角色和复现步骤。涉及剧情的内容请折叠，避免剧透。
 

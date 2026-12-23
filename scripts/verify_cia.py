@@ -15,15 +15,13 @@ from pathlib import Path
 
 PLACEHOLDER_BANNER_SHA256 = "d437a5d35e87270428e4cc760fd16331f62c1037455ab56391ba20e379801bf3"
 
-V75_SHA256 = "a800cf9bcea8426af0a0fc67467f8dca328065f7c5ecfb98d646fdc1681ff8bc"
+from release_review import approved, BANNER_SHA256
 
 REQUIRED_FILES = [
     "boot.bin",
     "pages.bin",
     "identity.bin",
     "ruina.strings",
-    "ruina.db",
-    "ruina.maps",
     "font/font.bin",
     "tex/tex_index.bin",
     "audio/audio_index.bin",
@@ -339,6 +337,11 @@ def verify_cia(
             print(f"[FAIL] RomFS file hash/size mismatch: {rel}")
             return 1
 
+    if manifest.get("translation_review_status") == "human_approved" and not approved(
+            files["ruina.strings"], files["identity.bin"]):
+        print("[FAIL] unverified human review claim")
+        return 1
+
     # Verify P3 / Gate 2 report linkage
     if not p3_report_path.exists():
         print(f"[FAIL] missing P3 Gate 2 report: {p3_report_path}")
@@ -364,10 +367,10 @@ def verify_cia(
         if manifest.get("translation_review_status") != "human_approved":
             print("[FAIL] strict-release requires human translation signoff")
             return 1
-        if manifest.get("banner_sha256") != V75_SHA256:
-            print("[FAIL] strict-release requires v7.5 floating city")
+        if manifest.get("banner_sha256") != BANNER_SHA256 or home_frames != 43200:
+            print("[FAIL] strict-release requires stereo floating city")
             return 1
-        if manifest.get("banner_status") != "official_m4":
+        if manifest.get("banner_status") != "floating_city_stereo":
             print(f"[FAIL] strict-release blocked by banner_status={manifest.get('banner_status')}")
             return 1
         if sha256(banner_bytes).hexdigest() == PLACEHOLDER_BANNER_SHA256:

@@ -55,11 +55,13 @@ class PresentationApp {
   bool guideOpen_ = false, inkHidden_ = false;
   bool suppressEraser_ = false, previousBattle_ = false;
   int backlogScroll_ = 0, returnScroll_ = 0, backlogPage_ = 0, returnPage_ = 0;
+  int dialoguePage_ = 0;
   int choiceFocus_ = 0;
 
   // Shop UI state
   int shopTab_ = 0;
   int shopFocus_ = 0;
+  int shopQuantity_ = 1;
   bool shopAwaitConfirm_ = false;
 
   // Number input UI state
@@ -89,6 +91,7 @@ class PresentationApp {
   void applyBattleImpact();
   void populateBattleHistory();
   bool playbackHistory_ = false;
+  int skipX_ = -1, skipY_ = -1;
   bool reportTouch_ = false, reportCancelled_ = false;
   void mixBattleSound(std::vector<SeCue> &cues);
   void addBattleReport(const BattleLogEvent &e);
@@ -100,6 +103,7 @@ class PresentationApp {
   int soundDelay_ = 0;
   void systemSound(int id, const BattleLogEvent *impact = nullptr);
   int pendingFadeOutMs_ = -1;
+  bool rememberMusic_ = false, recallMusic_ = false;
   bool pendingBgmPlay_ = false;
 
   SceneView cachedView_;
@@ -111,6 +115,7 @@ class PresentationApp {
   void startNewGame();
   void syncMessageWithVm();
   void rebuildView(float slider3d);
+  void deliverAudio();
   SceneMode currentMode() const;
   std::string formatBattleLogEvent(const BattleLogEvent &ev) const;
   NameInputView buildNameInputView() const;
@@ -120,10 +125,16 @@ class PresentationApp {
 
 public:
   PresentationApp(Bytes bootBin, Bytes pagesBin, Bytes identityBin,
-                  Bytes stringsBin, U seed, HardwareCaps caps = {});
+                  std::string stringsBin, U seed, HardwareCaps caps = {});
 
   void setStorage(SlotFiles *slots, AnnotationFiles *annFiles);
 
+  // An ambiguous or damaged archive must still go through the slot picker.
+  int continueSlot() const { return menu_.continueSlot(); }
+  const SaveSlotSummary *continuePreview() const {
+    const int slot = menu_.continueSlot();
+    return slot < 0 ? nullptr : &menu_.slotSummaries()[slot];
+  }
   VM &vm() { return vm_; }
   const VM &vm() const { return vm_; }
   const BilingualStore &strings() const { return strings_; }
@@ -144,16 +155,17 @@ public:
   bool isOnTitleScreen() const { return titleActive_; }
 
   // Lifecycle hooks (APT suspend/restore/sleep)
+  void notifyLifecycleResume();
   void setSuspended(bool on);
   void setSleeping(bool on);
   bool isPausedByLifecycle() const { return suspended_ || sleeping_; }
 
   // Authoritative once-per-frame step producing one shared immutable SceneView.
-  const SceneView &step(const InputFrame &frame);
+  const SceneView &step(const InputFrame &frame, bool present = true);
 
   // Atomic save/load transactions binding primary RUIN slot and RUINANN sidecar.
   SaveTransactionResult saveSlot(SlotFiles &slots, AnnotationFiles &annFiles,
-                                 U slot, U seconds);
+                                 U slot, U seconds, bool confirmRebuild = false);
   SaveTransactionResult loadSlot(SlotFiles &slots, AnnotationFiles &annFiles,
                                  U slot, bool allowRecovery = false,
                                  bool hideCorruptSidecar = false);

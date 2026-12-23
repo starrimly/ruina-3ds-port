@@ -29,12 +29,18 @@ struct MemSlots : SlotFiles {
 };
 
 struct MemAnns : AnnotationFiles {
+  std::string gallery;
+  std::string readGallery() override { return gallery; }
+  bool writeGallery(Bytes data) override { gallery = std::string(data); return true; }
+  bool throwOnAccess = false;
   std::map<std::pair<U, U>, std::string> files;
   std::string readSidecar(U slot, U generation) override {
+    if (throwOnAccess) throw std::runtime_error("annotation read failure");
     auto it = files.find({slot, generation});
     return it == files.end() ? std::string() : it->second;
   }
   bool writeSidecar(U slot, U generation, Bytes data) override {
+    if (throwOnAccess) throw std::runtime_error("annotation write failure");
     files[{slot, generation}] = std::string(data);
     return true;
   }
@@ -106,6 +112,23 @@ std::string encodeCmd(U op, U depth, std::string text,
   return out;
 }
 
+// Isolate one event fragment with the unmodified Japanese database and maps.
+template<class Setup, class Verify>
+void exercisePage(Bytes boot, Bytes ident, const std::string &commands, Setup setup, Verify verify) {
+  std::map<U, std::string> records;
+  Archive(boot, "RUBOOT", ident).each([&](U key, Bytes raw) { records[key] = raw; });
+  auto pages = packArchive("RUEVENT", ident, {{1, commands + encodeCmd(11410, 0, "", {1})}});
+  records[1].resize(12);
+  putU32(records[1], 1);
+  putU32(records[1], crc(pages));
+  auto database = packArchive("RUBOOT", ident, records);
+  VM vm(database, pages, ident, 42);
+  setup(vm);
+  vm.tick();
+  check(vm.wait == Wait::Time, "isolated event must reach stop");
+  verify(vm);
+}
+
 void settleVm(VM &vm) {
   for (int i = 0; i < 4000 && (vm.wait == Wait::Run || vm.wait == Wait::Time ||
                                (vm.wait == Wait::End && !vm.w.route.empty()));
@@ -162,12 +185,191 @@ int main() try {
   auto ident = readFile("work/bake/identity.bin");
   auto strings = readFile("work/bake/ruina.strings");
 
+  exercisePage(boot, ident, encodeCmd(10450, 0, "", {1,2,0,0,481}) +
+                            encodeCmd(10450, 0, "", {1,2,0,0,481}) +
+                            encodeCmd(10450, 0, "", {1,1,0,0,534}),
+    [](VM &vm) {
+      auto &hands = vm.w.actors.at(2).values;
+      hands[10] = hands[11] = 0;
+      vm.w.items[481] = 2;
+      vm.w.actors.at(1).values[11] = 740;
+      vm.w.items[740] = 0;
+    }, [](VM &vm) {
+      const auto &hands = vm.w.actors.at(2).values;
+      check(hands[10] == 481 && hands[11] == 481 && !vm.w.items[481],
+            "event lost second weapon");
+      const auto &knight = vm.w.actors.at(1).values;
+      check(knight[10] == 534 && !knight[11] && vm.w.items[740] == 1,
+            "event left shield under two-handed weapon");
+    });
+  {
+    VM vm(boot, pages, ident, 42);
+    vm.w.map = 18;
+    vm.w.party = {1};
+    auto rows = [&]() {
+      std::map<U,U> selected;
+      for (auto &ev : vm.visibleEvents())
+        if (ev.id == 59 || ev.id == 290 || ev.id == 291)
+          selected[ev.id] = ev.visualRow;
+      return selected;
+    };
+    vm.w.items[159] = 0;
+    vm.w.actors.at(2).values[10] = 159;
+    auto absent = rows();
+    vm.w.items[159] = 1;
+    auto held = rows();
+    vm.w.items[159] = 0;
+    vm.w.actors.at(1).values[10] = 159;
+    check(held.size() == 3 && held != absent && rows() == held,
+          "map 18 active party equipped item pages diverge from inventory");
+  }
+  exercisePage(boot, ident, encodeCmd(10420, 0, "", {1,1,0,0,1}) +
+                            encodeCmd(10410, 0, "", {1,1,1,0,99999}),
+    [](VM &vm) {
+      vm.w.actors.at(1).values[0] = 1;
+      vm.w.actors.at(1).skills.clear();
+    }, [](VM &vm) {
+      auto &a = vm.w.actors.at(1);
+      check(a.values[0] == 2 && !a.values[1], "negative EXP demoted actor");
+      check(!a.skills.count(403) && a.skills.count(188), "level restored forgotten skill");
+    });
+  {
+    std::string traps;
+    for (int i = 1; i <= 20; ++i)
+      traps += encodeCmd(10500, 0, "", {1,1,20,0,0,4,1,i});
+    exercisePage(boot, ident, traps,
+      [](VM &vm) { vm.w.actors.at(1).values[2] = 999; },
+      [](VM &vm) {
+        for (int i = 1; i <= 20; ++i)
+          check(vm.w.var(i) >= 16 && vm.w.var(i) <= 24, "trap exceeds 5% per variance unit");
+      });
+  }
+  for (int equipped : {0, 1}) {
+    exercisePage(boot, ident, encodeCmd(10220, 0, "", {0,312,312,0,4,784,1}),
+      [&](VM &vm) {
+        vm.w.map = 36;
+        vm.w.party = {1};
+        vm.w.items[784] = 3;
+        vm.w.actors.at(1).values[14] = equipped ? 784 : 0;
+      }, [&](VM &vm) { check(vm.w.var(312) == equipped, "map 36 counted gems in pack"); });
+  }
+  for (int pan : {0, -40}) {
+    exercisePage(boot, ident, encodeCmd(10220, 0, "", {0,13,13,0,6,10001,4}) +
+                              encodeCmd(10220, 0, "", {0,14,14,0,6,10001,5}),
+      [&](VM &vm) { vm.w.map = 12; vm.w.x = 16; vm.w.y = 26; vm.show.camera.y = pan; },
+      [](VM &vm) {
+        auto bounds = ViewportTransform::mapBounds(vm, true);
+        check(vm.w.var(13) == 264 - bounds.minWx && vm.w.var(14) == 432 - bounds.minWy,
+              "map 12 screen coordinates ignore camera");
+        if (!vm.show.camera.y) check(vm.w.var(14) + 8 < 240, "map 12 tooltip off screen");
+      });
+  }
+  // Map 5 uses two independent upper tiles per NPC. Only the face runs a script.
+  {
+    VM vm(boot, pages, ident, 42);
+    BilingualStore store(strings, ident);
+    vm.w.map = 5;
+    vm.w.party = {1};
+    vm.w.var(41) = 4;
+    vm.w.x = 15;
+    vm.w.y = 7;
+    auto view = [&](bool expanded = false) {
+      return buildSceneView(vm, store, {}, {}, expanded ? SceneMode::MapExpanded : SceneMode::Explore,
+                            1, nullptr, 0, {}, {}, {}, {}, 0, {}, expanded, "", "");
+    };
+    auto tile = [](const SceneView &s, U id) {
+      for (const auto &e : s.eventSprites)
+        if (e.id == id) return e.charName.empty() ? int(e.tileId()) - 10000 : -1;
+      return 0;
+    };
+    auto hall = view();
+    check(tile(hall, 4) == 2 && hall.canInvestigate, "lord face and investigate prompt");
+    vm.show.actors[4].opacity = 0;
+    check(!view().canInvestigate && !tile(view(), 4), "faded face has no prompt");
+    vm.show.actors.clear();
+    check(tile(hall, 5) == 8 && tile(hall, 11) == 9, "unscripted lower halves");
+    check(tile(hall, 7) == -1 && tile(hall, 38) == -1, "exit and story marker");
+    vm.w.y = 8;
+    auto expanded = view(true);
+    check(tile(expanded, 4) == 2 && tile(expanded, 5) == 8 && !expanded.canInvestigate,
+          "body is visible on touch map without a false prompt");
+    vm.w.var(41) = 5;
+    check(!tile(view(), 38), "story marker disappears after talking");
+    vm.w.var(41) = 20;
+    check(!tile(view(), 13), "blank page hides unscripted tile");
+    vm.w.var(41) = 30;
+    check(tile(view(), 13) == 114, "same event selects another unscripted tile");
+    vm.w.sw(127) = 1;
+    auto hidden = view();
+    check(!tile(hidden, 4) && !tile(hidden, 5) && tile(hidden, 13) == 117,
+          "switch selects exact visual page, including a blank one");
+    vm.w.sw(127) = 0;
+    vm.w.var(41) = 4;
+    vm.w.x = 13;
+    vm.w.y = 12;
+    vm.wait = Wait::End;
+    InputRouter touchWalk;
+    InputFrame tap{};
+    tap.tx = 15 * 16 + 8;
+    tap.ty = 12 * 16 + 8;
+    auto route = [&](TouchPhase phase) {
+      tap.touchPhase = phase;
+      return touchWalk.route(tap, vm, SceneMode::MapExpanded, 1, true, false, PenTool::Line, true);
+    };
+    check(route(TouchPhase::Down).dir == -1 && route(TouchPhase::Up).dir == 2,
+          "tap begins two-tile walk");
+    vm.w.x = 14;
+    vm.show.walk.begin(1, 0, false);
+    for (int i = 0; i < 5; ++i) {
+      check(route(TouchPhase::None).dir == -1, "touch path waits for the displayed step");
+      vm.updateVisualTimers();
+    }
+    check(route(TouchPhase::None).dir == 2 && !touchWalk.hasQueuedMapSteps(),
+          "touch path resumes on the next movement beat");
+    vm.show.walk = {}; // Match transfer() before setting up the next map.
+    vm.w.map = 3;
+    auto town = view();
+    check(std::any_of(town.eventSprites.begin(), town.eventSprites.end(), [](const auto &e) {
+      return e.marker == EventSpriteView::Marker::Alert && e.frame(0) == 1 && e.frame(12) == 2 &&
+             e.frame(24) == 1 && e.frame(36) == 0;
+    }), "town exclamation uses original animated frames");
+
+    for (bool fast : {false, true}) {
+      VM::Footstep step;
+      const int frames = fast ? 3 : 6;
+      int prev = 0;
+      for (int i = 0; i < 3 * frames; ++i) {
+        if (step.left) --step.left;
+        if (i % frames == 0) step.begin(1, 0, fast);
+        int pixel = (1 + i / frames) * 16 + step.x();
+        check(pixel > prev && pixel - prev <= (fast ? 6 : 3), "continuous cursor cadence");
+        prev = pixel;
+      }
+      check(prev == 48, "cursor lands exactly on grid");
+    }
+    vm.w.map = 23;
+    vm.w.x = 16;
+    vm.w.y = 12;
+    vm.show.walk.begin(1, 0, false);
+    auto moving = view(true);
+    check(moving.playerOffsetX == -13 && moving.playerOffsetX == view().playerOffsetX,
+          "expanded and normal maps track the same cursor");
+    int tx, ty;
+    check(ViewportTransform::bottomTouchToWorldTile(14, 15, {3, 2, 322, 241}, tx, ty) &&
+              tx == 1 && ty == 1, "touch accounts for sub-tile scrolling");
+  }
+
   // 1. BilingualStore: real RUINSTR load, L cycle, fallback to JA, draft fidelity.
   {
     BilingualStore store(strings, ident);
     check(!store.empty() && store.size() > 20000, "ruina.strings non-empty");
     const auto *first = store.findById(1);
     check(first != nullptr && !first->ja.empty(), "record #1 present");
+    auto snapshot = store;
+    store.load(strings,ident);
+    check(snapshot.findById(1)->ja == store.findById(1)->ja &&
+          snapshot.findById(1)->ja.data()!=store.findById(1)->ja.data(),"string views survive reload");
+    first = store.findById(1);
     check(first->status != TranslationStatus::Approved,
           "draft translations never elevated to Approved");
     check(cycleLanguage(Language::Zh) == Language::Ja &&
@@ -231,6 +433,39 @@ int main() try {
     std::string strBin = packArchive("RUINSTR", ident, {{1, rec}, {2, recActor}});
     BilingualStore localStore(strBin, ident);
 
+    {
+      vm.w.party = {5};
+      auto make = [&](const std::string &text) {
+        return MessageInstance(7, 1, 1, vm, text, localStore, Language::Ja);
+      };
+      auto fast = make(R"(\>速读\<慢读)");
+      fast.revealStep(1);
+      check(fast.visibleText() == "速读" && !fast.instantMode, "instant crossed end marker");
+      fast.revealStep(1);
+      check(fast.visibleText() == "速读慢", "normal speed resumes");
+      auto pause = make(R"(甲\.乙\|丙)");
+      pause.revealStep(16);
+      check(pause.visibleText() == "甲" && pause.pendingPauseFrames == 15, "short pause clamp");
+      for (int i = 0; i < 15; ++i) pause.revealStep(2);
+      pause.revealStep(16);
+      check(pause.visibleText() == "甲乙" && pause.pendingPauseFrames == 60, "long pause clamp");
+      auto only = make(R"(\|\^)");
+      only.revealStep(2);
+      check(!only.isFullyRevealed() && only.pendingPauseFrames == 60, "control-only delay");
+      for (int i = 0; i < 61; ++i) only.revealStep(2);
+      check(only.isFullyRevealed() && only.autoClose, "control-only close");
+      auto stop = make(R"(\>前\!中\!后)");
+      stop.revealAll();
+      check(stop.visibleText() == "前" && stop.waitingForKeyAnchor, "first stop");
+      stop.relayout(Language::Zh);
+      stop.revealAll();
+      check(stop.visibleText() == "前中" && stop.waitingForKeyAnchor, "second stop");
+      stop.revealAll();
+      check(stop.isFullyRevealed() && !stop.waitingForKeyAnchor, "last stop");
+      auto name = make(R"(\N[0]\汉字)");
+      check(name.fullDisplayText() == "パリス汉字" && name.totalVisibleCodepoints() == 5,
+            "party leader and escaped UTF-8");
+    }
     MessageInstance msg(1, 10, 1, vm, ja, localStore, Language::Zh, "");
     check(msg.cycleDetected, "mutual macro cycle intercepted");
     check(msg.showGoldWindow, "\\$ marks showGoldWindow instead of inline garbage");
@@ -406,6 +641,12 @@ int main() try {
     check(!offZero.stereoActive && offZero.uiTextTotal == 0.0f,
           "slider below threshold keeps 2D");
     auto offActive = sc.compute(prefs, n3ds, 0.5f);
+    for (int i = 0; i < 5; ++i) {
+      const float before = i ? offActive.sliderFiltered : 0.f;
+      if (i) offActive = sc.compute(prefs, n3ds, .5f);
+      check(offActive.sliderFiltered > before && offActive.sliderFiltered - before <= .121f,
+            "stereo ramps continuously from zero");
+    }
     check(offActive.stereoActive && offActive.uiTextTotal == 0.0f,
           "UI text strictly zero parallax");
     check(offActive.backgroundTotal > 1.7f && offActive.foregroundWeatherTotal < 0.0f,
@@ -439,6 +680,7 @@ int main() try {
     }
     prefs.stereoTier = StereoTier::Standard;
     sc.reset();
+    for (int i = 0; i < 5; ++i) sc.compute(prefs, n3ds, .5f);
     const auto half = sc.compute(prefs, n3ds, .5f);
     check(sc.compute(prefs, n3ds, .506f).sliderFiltered == half.sliderFiltered,
           "steady slider rejects jitter");
@@ -564,6 +806,21 @@ int main() try {
     MemAnns anns;
     app.setStorage(&slots, &anns);
 
+    {
+      MenuController gallery;
+      SceneView scene;
+      scene.mode = SceneMode::Message;
+      scene.mapId = 2;
+      scene.activePictures = {{1, "風景・蓮"}, {20, "地名"}};
+      gallery.rememberScenery(scene);
+      auto damaged = gallery.galleryData();
+      damaged.back() ^= 1;
+      MenuController clean;
+      check(!clean.mergeGallery(damaged) && !clean.buildTitleView(0, app.preferences()).items[3].enabled,
+            "gallery checksum rejection is atomic");
+      check(gallery.buildTitleView(0, app.preferences()).items[3].enabled,
+            "foreground nameplate does not mask gallery unlock");
+    }
     // Must boot into authentic Ruina Title Screen first!
     check(app.isOnTitleScreen() && app.lastView().mode == SceneMode::Title,
           "boots into authentic Ruina Title Screen");
@@ -601,6 +858,78 @@ int main() try {
       a.step(input);
     };
     using Layout = ViewportTransform;
+  auto singleTarget = Layout::battleEnemyRect(0, 1);
+  check(singleTarget.contains(160, 127) && !singleTarget.contains(40, 90) &&
+        !singleTarget.contains(160, 64) && !singleTarget.contains(160, 185),
+        "single enemy uses the centered parchment row");
+    {
+      for (bool stereo : {true, false}) {
+        auto caps = n3ds;
+        caps.supportsStereo3D = stereo;
+        PresentationApp settings(boot, pages, ident, strings, 42, caps);
+        settings.step({});
+        tap(settings, Layout::titleRect(4));
+        keyPress(settings, btn::kDown);
+        keyPress(settings, btn::kDown);
+        int px = settings.preferences().fontSize;
+        keyPress(settings, btn::kLeft);
+        check(settings.preferences().fontSize == (px == 12 ? 16 : px-2), "smaller type with left");
+        keyPress(settings, btn::kRight);
+        check(settings.preferences().fontSize == px, "larger type with right");
+        keyPress(settings, btn::kDown);
+        if (stereo) keyPress(settings, btn::kDown);
+        bool pure = settings.preferences().pureMode;
+        keyPress(settings, btn::kRight);
+        check(settings.preferences().pureMode != pure, "pure mode uses setting ID on 2DS");
+      }
+      PresentationApp resume(boot, pages, ident, strings, 42, n3ds);
+      resume.step({});
+      touchAt(resume, TouchPhase::Down, 280, 12);
+      const auto initial = resume.preferences().language;
+      resume.notifyLifecycleResume();
+      touchAt(resume, TouchPhase::Up, 280, 12);
+      check(resume.preferences().language == initial, "stale touch released across resume");
+      resume.notifyLifecycleResume();
+      keyPress(resume, btn::kL);
+      check(resume.preferences().language == cycleLanguage(initial), "first L after resume");
+      PresentationApp history(boot, pages, ident, strings, 42, n3ds);
+      keyPress(history, btn::kA);
+      history.vm().wait = Wait::Text;
+      ++history.vm().token;
+      history.vm().text = R"(前\!秘密)";
+      history.step({});
+      keyPress(history, btn::kY);
+      check(history.lastView().mode == SceneMode::Backlog && history.readLog().size() &&
+            history.readLog().entries().back().expandedJa == "前", "Y leaked hidden text");
+      PresentationApp over(boot, pages, ident, strings, 42, n3ds);
+      over.vm().wait = Wait::Title;
+      over.vm().show.gameOver = true;
+      auto lang = over.preferences().language;
+      for (U key : {U(btn::kL), U(btn::kL | btn::kA), U(btn::kL | btn::kB | btn::kStart), 0u}) {
+        if (key) keyPress(over, key);
+        else tap(over, Layout::kLanguageRect);
+        lang = cycleLanguage(lang);
+        check(over.lastView().gameOver && over.preferences().language == lang,
+              "GameOver language takes precedence over exit");
+      }
+      PresentationApp dialog(boot, pages, ident, strings, 42, n3ds);
+      keyPress(dialog, btn::kA);
+      dialog.vm().wait = Wait::Text;
+      ++dialog.vm().token;
+      dialog.vm().text = R"(abcdef\^)";
+      dialog.step({});
+      touchAt(dialog, TouchPhase::Down, 280, 12);
+      check(dialog.activeMessage() && dialog.activeMessage()->autoClose, "auto close fixture");
+      const auto before = dialog.activeMessage()->revealedCodepoints();
+      const auto token = dialog.vm().token;
+      lang = dialog.preferences().language;
+      touchAt(dialog, TouchPhase::Up, 280, 12);
+      check(dialog.preferences().language == cycleLanguage(lang) && dialog.vm().token == token &&
+            dialog.activeMessage() && dialog.activeMessage()->revealedCodepoints() == before,
+            "touch language before auto close");
+      dialog.step({});
+      check(dialog.vm().token != token, "auto close resumes next frame");
+    }
     {
       PresentationApp setup(boot, pages, ident, strings, 42, n3ds);
       setup.step({});
@@ -643,10 +972,20 @@ int main() try {
     InputFrame nav{};
     nav.pressed = btn::kDown;
     app.step(nav);
-    check(app.lastView().menu.focusIndex == 3, "skip unavailable saves");
+    check(app.lastView().menu.focusIndex == 1, "focus disabled Continue for reason");
+    nav.held = btn::kDown;
+    nav.pressed = 0;
+    for(int n=1;n<=23;++n) {
+      app.step(nav);
+      check(app.lastView().menu.focusIndex == (n<18?1:n<23?2:3), "18/5 menu repeat");
+    }
+    nav.held = 0;
     nav.pressed = btn::kUp;
     app.step(nav);
-    check(app.lastView().menu.focusIndex == 0, "skip unavailable saves backwards");
+    app.step(nav);
+    nav.pressed = btn::kUp;
+    app.step(nav);
+    check(app.lastView().menu.focusIndex == 0, "navigate back from disabled row");
 
     // Select New Game (item 0) with A
     {
@@ -683,6 +1022,26 @@ int main() try {
       a.step(f);
       settleApp(a);
     };
+    {
+      {
+        PresentationApp credits(boot, pages, ident, strings, 42, n3ds);
+        tap(credits, Layout::titleRect(5));
+        touchAt(credits, TouchPhase::Down, 100, 70);
+        check(credits.lastView().mode == SceneMode::Credits &&
+              credits.lastView().pressed.control == Control::None, "credits have no invisible rows");
+        touchAt(credits, TouchPhase::Up, 100, 70);
+        check(credits.lastView().mode == SceneMode::Credits, "credits body is inert");
+        tap(credits, Layout::kFooterRect);
+        check(credits.lastView().mode == SceneMode::Title, "credits footer closes");
+      }
+      PresentationApp planar(boot, pages, ident, strings, 42, {false, false, false, false, "2DS"});
+      tap(planar, Layout::titleRect(4));
+      const auto &rows = planar.lastView().menu.items;
+      check(rows.size() == 5 && rows[3].id == 4 && rows[4].id == 5, "2DS omits stereo row");
+      for (int i = 0; i < 3; ++i) keyPress(planar, btn::kDown);
+      keyPress(planar, btn::kA);
+      check(planar.preferences().pureMode, "2DS remapped pure mode");
+    }
     // Step 0: dismiss first opening message -> reaches 4-origin choice screen!
     sendAppKey(app, "A");
     check(app.vm().wait == Wait::Choice, "reached 4-origin choice screen");
@@ -702,6 +1061,14 @@ int main() try {
       }
       // Verify L cycles language on Choice screen without consuming choice!
       U tokChoice = app.vm().token;
+      keyPress(app, btn::kDown);
+      const int savedFocus = app.lastView().choiceFocus;
+      keyPress(app, btn::kY);
+      check(app.lastView().mode == SceneMode::Backlog, "history from choice");
+      keyPress(app, btn::kB);
+      check(app.lastView().mode == SceneMode::Choice && savedFocus == app.lastView().choiceFocus &&
+            tokChoice == app.vm().token, "choice focus survives history");
+      keyPress(app, btn::kUp);
       InputFrame lPress{};
       lPress.pressed = btn::kL;
       const auto &svJa = app.step(lPress);
@@ -854,8 +1221,8 @@ int main() try {
       const auto &eqView = app.step(confirm);
       check(eqView.menu.category == TabCategory::Equip && eqView.menu.items.size() == 5,
             "Equip screen lists 5 slots");
-      check(eqView.menu.detail.find("ATK") != std::string::npos &&
-                eqView.menu.detail.find("DEF") != std::string::npos,
+      check(eqView.menu.detail.find("攻") != std::string::npos &&
+                eqView.menu.detail.find("防") != std::string::npos,
             "Equip screen displays live stat summary");
       for (const auto &row : eqView.menu.items)
         check(row.label.find('$') == std::string::npos, "equipment renders RM icons");
@@ -931,12 +1298,18 @@ int main() try {
       };
       check(route(SceneMode::Explore).dir == 3, "first direction step");
       f.pressed = 0;
-      for (int i = 0; i < 11; ++i)
+      for (int i = 0; i < 5; ++i)
         check(route(SceneMode::Explore).dir == -1, "no premature movement");
       check(route(SceneMode::Explore).dir == 3, "first held step");
       for (int i = 0; i < 5; ++i)
         check(route(SceneMode::Explore).dir == -1, "held step interval");
       check(route(SceneMode::Explore).dir == 3, "repeat step");
+      f.held |= btn::kA;
+      f.pressed = btn::kUp;
+      check(route(SceneMode::Explore).key == 5, "accelerated direction");
+      f.pressed = 0;
+      check(route(SceneMode::Explore).dir == -1 && route(SceneMode::Explore).dir == -1 &&
+                route(SceneMode::Explore).dir == 3, "accelerated cadence");
       route(SceneMode::Menu);
       for (int i = 0; i < 15; ++i)
         check(route(SceneMode::Explore).dir == -1, "menu cancels repeat");
@@ -953,17 +1326,62 @@ int main() try {
       InputFrame down{};
       down.pressed = btn::kDown;
       titleApp.step(down); // Focus Continue
+      check(titleApp.lastView().menu.detail.find("01    00:02") == 0,
+            "continue identifies slot and elapsed time before loading");
       InputFrame ok{};
       ok.pressed = btn::kA;
       titleApp.step(ok);
       check(!titleApp.isOnTitleScreen() && titleApp.vm().w.map == 23,
             "Title Continue loads real save slot into Cave map 23");
+      {
+        MemSlots saves;
+        MemAnns notes;
+        PresentationApp writer(boot, pages, ident, strings, 42, n3ds);
+        check(writer.loadSlot(slots, anns, 0, true).ok, "load for tab memory");
+        writer.vm().w.canSave = true;
+        tap(writer, Layout::handbookEntryRect(0));
+        if (!writer.lastView().menu.tabIndex)
+          tap(writer, Layout::kMenuSwitch);
+        keyPress(writer, btn::kB);
+        for (int i = 0; i < 3; ++i)
+          check(writer.saveSlot(saves, notes, 0, 5 + i).ok, "save tab memory");
+        tap(writer, Layout::handbookEntryRect(0));
+        check(writer.lastView().menu.tabIndex == 1, "three saves retain field tab");
+        PresentationApp reader(boot, pages, ident, strings, 42, n3ds);
+        reader.setStorage(&saves, &notes);
+        tap(reader, Layout::titleRect(2));
+        tap(reader, Layout::saveSlotRect(0));
+        if (reader.lastView().menu.awaitingConfirm)
+          keyPress(reader, btn::kA);
+        check(!reader.isOnTitleScreen(), "load via title archive");
+        tap(reader, Layout::handbookEntryRect(4));
+        check(reader.lastView().mode == SceneMode::SaveLoad &&
+              reader.lastView().menu.tabIndex == 0 && !reader.lastView().menu.awaitingConfirm,
+              "title archive does not change save tab");
+        keyPress(reader, btn::kB);
+        tap(reader, Layout::handbookEntryRect(0));
+        check(reader.lastView().menu.tabIndex == 1, "cold load retains field tab");
+      }
+      {
+        PresentationApp cold(boot, pages, ident, strings, 42, n3ds);
+        cold.setStorage(&slots, &anns);
+        check(cold.lastView().menu.items[3].enabled, "gallery available after restart");
+        tap(cold, Layout::titleRect(3));
+        check(cold.lastView().menu.previewPicture == "風景・蓮", "cold title previews seen art");
+        keyPress(cold, btn::kB);
+        check(cold.loadSlot(slots, anns, 0, true).ok, "load with gallery");
+        keyPress(cold, btn::kX);
+        keyPress(cold, btn::kA);
+        check(cold.lastView().menu.previewPicture == "風景・蓮", "loading keeps gallery");
+      }
       MemSlots copy = slots;
       MemAnns notes;
       titleApp.setStorage(&copy, &notes);
       keyPress(titleApp, btn::kX);
-      for (int i = 0; i < 4; ++i)
-        keyPress(titleApp, btn::kDown);
+      check(titleApp.lastView().menu.focusIndex == 6 &&
+            titleApp.lastView().menu.scrollAnchor == 2, "gallery focus and first visible row restored");
+      for (int i = 0; i < 2; ++i)
+        keyPress(titleApp, btn::kUp);
       keyPress(titleApp, btn::kA);
       check(titleApp.lastView().mode == SceneMode::SaveLoad, "archive from main menu");
       keyPress(titleApp, btn::kB);
@@ -1153,6 +1571,9 @@ int main() try {
         check(!inspect.lastView().menu.items[1].enabled && inspect.lastView().menu.items[2].enabled,
               "unreadable archives are inspectable but cannot continue");
         keyPress(inspect, btn::kDown);
+        check(inspect.lastView().menu.focusIndex == 1 && !inspect.lastView().menu.detail.empty(),
+              "disabled reason reachable by D-pad");
+        keyPress(inspect, btn::kDown);
         keyPress(inspect, btn::kA);
         check(inspect.lastView().mode == SceneMode::SaveLoad &&
                   inspect.lastView().menu.focusIndex == 3 && inspect.lastView().menu.archive[3].damaged,
@@ -1172,6 +1593,22 @@ int main() try {
       check(!menu.slotSummaries()[4].exists && menu.slotSummaries()[4].damaged &&
                 menu.slotSummaries()[0].generation == 1 && menu.slotSummaries()[0].damaged,
             "reject wrong parity and identity even with valid checksum");
+      {
+        PresentationApp repair(boot, pages, ident, strings, 42, n3ds);
+        repair.setStorage(&copy, &notes);
+        check(repair.loadSlot(copy, notes, 0, true).ok, "recover archive");
+        repair.vm().w.canSave = true;
+        const auto safe = copy.data[0][1];
+        tap(repair, Layout::handbookEntryRect(4));
+        tap(repair, Layout::saveTabRect(0));
+        tap(repair, Layout::saveSlotRect(0));
+        check(repair.lastView().menu.awaitingConfirm && copy.data[0][1] == safe &&
+              repair.lastView().menu.detail.find("修复") != std::string::npos,
+              "warn before repairing a damaged slot");
+        keyPress(repair, btn::kA);
+        check(copy.data[0][1] == safe && Save::inspect(repair.vm(), copy.data[0][0], 0, 0).generation == 2,
+              "confirm repairs only broken generation");
+      }
       PresentationApp fromTitle(boot, pages, ident, strings, 42, n3ds);
       fromTitle.setStorage(&copy, &notes);
       tap(fromTitle, Layout::titleRect(2));
@@ -1198,6 +1635,28 @@ int main() try {
       check(shop.lastView().menu.items.at(0).suffix.find(std::to_string(cost) + " G") == 0,
             "price has reserved space");
       tap(shop, Layout::menuItemRect(0));
+      keyPress(shop, btn::kRight);
+      check(shop.lastView().menu.confirmPrompt.find("2") != std::string::npos,"quantity two");
+      const auto two = shop.lastView().menu.confirmPrompt;
+      tap(shop, Layout::menuItemRect(0));
+      check(shop.lastView().menu.confirmPrompt == two &&
+            shop.lastView().menu.detail.find(std::to_string(50000 - 2 * cost) + " G") != std::string::npos,
+            "purchase preview preserves quantity and shows remaining balance");
+      tap(shop, Layout::kMenuSwitch);
+      check(shop.lastView().menu.confirmPrompt == two && shop.lastView().menu.switchHint.empty(),
+            "inactive shop tab must never adjust quantity");
+      keyPress(shop, btn::kA | btn::kB);
+      check(!shop.lastView().menu.awaitingConfirm && !v.w.items[22],
+            "cancel wins over confirm on a purchase");
+      InputFrame hold{};
+      hold.held = hold.pressed = btn::kDown;
+      shop.step(hold);
+      hold.pressed = btn::kA;
+      shop.step(hold);
+      hold.pressed = 0;
+      const auto one = shop.lastView().menu.confirmPrompt;
+      for (int i=0; i<25; ++i) shop.step(hold);
+      check(shop.lastView().menu.confirmPrompt == one, "list repeat cannot spill into quantity");
       tap(shop, Layout::kShopCancel);
       check(v.w.gold == 50000 && !v.w.items[22] && !shop.lastView().menu.awaitingConfirm,
             "shop cancel leaves money and inventory untouched");
@@ -1209,6 +1668,19 @@ int main() try {
       tap(shop, Layout::menuItemRect(0));
       tap(shop, Layout::kShopAccept);
       check(!v.w.items[22] && v.w.gold == 50000 - cost + cost / 2, "touch sells exactly one");
+      check(cost >= 2, "nonzero resale price");
+      v.w.items[22] = 4;
+      v.w.gold = 999999 - cost / 2;
+      shop.step({});
+      keyPress(shop, btn::kA);
+      keyPress(shop, btn::kUp);
+      keyPress(shop, btn::kA);
+      check(v.w.gold == 999999 && v.w.items[22] == 3, "cap sale at creditable proceeds");
+      check(!shop.lastView().menu.items.front().enabled, "full wallet disables sale");
+      keyPress(shop, btn::kA);
+      check(!shop.lastView().menu.awaitingConfirm && !shop.lastView().statusBanner.empty(),
+            "explain full wallet");
+      v.w.gold = 50000;
       for (int protectedId : {20, 21, 201, 207, 253, 254, 255}) {
         v.w.items.fill(0);
         v.w.items[protectedId] = 1;
@@ -1264,6 +1736,35 @@ int main() try {
             "BattleView populated backdrop and enemies");
       // Exercise all ten touch slots and party targeting without consuming a turn.
       auto &vm = bApp.vm();
+      {
+        VM autoTeam = vm;
+        autoTeam.fight.actorIdx = autoTeam.w.party.size();
+        autoTeam.fight.escape = 1;
+        InputRouter router;
+        auto route = [&](InputFrame frame) {
+          return router.route(frame, autoTeam, SceneMode::Battle, 1, false, false, PenTool::Line, true);
+        };
+        InputFrame frame{};
+        auto rect = Layout::battleCommandRect(3);
+        frame.tx = rect.x + 4;
+        frame.ty = rect.y + 4;
+        frame.touchPhase = TouchPhase::Down;
+        route(frame);
+        frame.touchPhase = TouchPhase::Up;
+        check(route(frame).kind == IntentKind::BattleNavigate, "touch escape previews first");
+        frame.touchPhase = TouchPhase::Down;
+        route(frame);
+        frame.touchPhase = TouchPhase::Up;
+        auto flee = route(frame);
+        check(flee.kind == IntentKind::BattleCommit && flee.choice == 2, "touch escape without a manual actor");
+        frame = {};
+        frame.pressed = btn::kUp;
+        route(frame);
+        frame.pressed = btn::kA;
+        check(route(frame).choice == 2, "D-pad selects party escape");
+        autoTeam.fight.escape = 0;
+        check(route(frame).choice == 0, "A still continues a forced fight");
+      }
       const auto song = vm.fight.music;
       vm.fight.backdrop = "戦闘背景・玉座";
       vm.fight.music = {11510, "boss05", {1000, 80, 95, 45}};
@@ -1274,8 +1775,17 @@ int main() try {
       vm.fight.backdrop.clear();
       vm.fight.music = song;
       auto saved = vm.fight.foes;
+      vm.fight.foes.resize(1);
+      bApp.step({});
+      const auto duelName = bApp.lastView().battle.enemies.at(0).label;
+      check(!duelName.empty() && duelName.front() != '#' && duelName.rfind("1 ", 0) != 0,
+            "duel uses the enemy name alone");
+      vm.fight.foes = saved;
       vm.fight.foes.resize(10, saved.front());
       keyPress(bApp, btn::kA);
+      const auto &formation = bApp.lastView().battle.enemies;
+      check(formation.at(0).label == "1 " + duelName && formation.at(9).label.rfind("10 ", 0) == 0,
+            "formation numbers precede names, including the tenth foe");
       keyPress(bApp, btn::kDown);
       check(bApp.lastView().battle.previewTarget == 3, "down follows three-column enemy grid");
       vm.fight.foes[6].hidden = true;
@@ -1293,6 +1803,30 @@ int main() try {
       auto originalItems = vm.w.items;
       auto &caster = vm.w.actors.at(vm.w.hero());
       const auto originalMP = caster.values[3];
+      {
+        VM group = vm;
+        auto &actor = group.w.actors.at(group.w.hero());
+        int skill = 1;
+        while (skill < 400 && (!group.skillUsableInBattle(skill) || group.battleScope(3, skill) != 1))
+          ++skill;
+        check(skill < 400, "group spell fixture");
+        actor.skills = {skill};
+        actor.values[3] = 999;
+        InputRouter input;
+        auto press = [&](Rect r) {
+          InputFrame f{};
+          f.tx = r.x + 3; f.ty = r.y + 3;
+          f.touchPhase = TouchPhase::Down;
+          input.route(f, group, SceneMode::Battle, 1, false, false, PenTool::Line, true);
+          f.touchPhase = TouchPhase::Up;
+          return input.route(f, group, SceneMode::Battle, 1, false, false, PenTool::Line, true);
+        };
+        press(Layout::battleCommandRect(1));
+        check(press(Layout::battleListRect(0)).kind == IntentKind::BattleNavigate,
+              "all-enemy spell previews before commit");
+        auto commit = press(Layout::battleListRect(0));
+        check(commit.kind == IntentKind::BattleCommit && commit.skill == skill, "second tap casts");
+      }
       caster.skills = {26, 201};
       caster.values[3] = 0;
       tap(bApp, Layout::battleCommandRect(1));
@@ -1342,7 +1876,7 @@ int main() try {
         const auto token = vm.token;
         const auto hpAfter = friendActor.values[2];
         const auto mpAfter = caster.values[3];
-        check(hpAfter == 32 && mpAfter == 16, "cave heal and cost fixture");
+        check(hpAfter == 31 && mpAfter == 16, "cave heal and cost fixture");
         bool sawHeal = false, sawFollowing = false;
         for (int t = 0; t < 200 && bApp.lastView().battle.playback.active; ++t) {
           const auto &v = bApp.lastView();
@@ -1354,17 +1888,19 @@ int main() try {
               check(v.party.at(1).hp == 10 && v.party.at(0).sp == 20,
                     "healing not revealed before impact");
             if (inputMode == 1 || (inputMode == 4 && p.impacted)) f.pressed = btn::kA;
-            if (inputMode == 2) { f.touchPhase = TouchPhase::Down; f.tx = 154; f.ty = 153; }
+            if (inputMode == 2) { f.touchPhase = p.age ? TouchPhase::Up : TouchPhase::Down; f.tx = 154; f.ty = 153; }
             if (inputMode == 3) f.held = btn::kA;
-          } else if (sawHeal) {
+          } else if (sawHeal && !sawFollowing) {
             sawFollowing = true;
-            check(v.party.at(1).hp == hpAfter && v.party.at(0).sp == mpAfter,
+            // Skill 26 caps at 32, then an enemy hit takes 1 HP.
+            check(v.party.at(1).hp == 32 && v.party.at(0).sp == mpAfter,
                   "healing and cost synchronized before next action");
           }
           bApp.step(f);
         }
         check(sawFollowing && !bApp.lastView().battle.playback.active &&
-              vm.w.draws == draws && vm.token == token && friendActor.values[2] == hpAfter,
+              vm.w.draws == draws && vm.token == token && friendActor.values[2] == hpAfter &&
+              bApp.lastView().party.at(1).hp == hpAfter,
               "skip never changes resolved round or advances scripts");
         continue;
       }
@@ -1381,14 +1917,14 @@ int main() try {
       bApp.step(aPress);
       check(bApp.lastView().battle.selectingTarget, "first A enters battle target selection");
       int enemy = bApp.lastView().battle.previewTarget;
-      tap(bApp, Layout::battleEnemyRect(enemy));
+      tap(bApp, Layout::battleEnemyRect(enemy, int(vm.fight.foes.size())));
       check(bApp.lastView().battle.selectingTarget && bApp.lastView().battle.recentReports.empty(),
             "first tap on default keyboard target previews only");
       keyPress(bApp, btn::kL);
       check(bApp.lastView().battle.previewTarget == enemy, "L keeps target focus");
-      tap(bApp, Layout::battleEnemyRect(enemy));
+      tap(bApp, Layout::battleEnemyRect(enemy, int(vm.fight.foes.size())));
       check(bApp.lastView().battle.selectingTarget, "L disarms prior touch");
-      tap(bApp, Layout::battleEnemyRect(enemy));
+      tap(bApp, Layout::battleEnemyRect(enemy, int(vm.fight.foes.size())));
       check(bApp.lastView().battle.playback.active && !bApp.lastView().battle.playback.line.empty() &&
                 !bApp.lastView().battle.selectingTarget, "committed turn presents the first action");
       const auto rngBeforeReport = vm.w.draws;
@@ -1466,12 +2002,13 @@ int main() try {
         check(bApp.vm().fight.round == round && bApp.lastView().mode == SceneMode::Battle,
               "reading a report never commits a turn");
       }
+      const auto xp = bApp.preferences().language == Language::Ja ? "EXP+" : "经验+";
       bool sawReward = false;
       for (int i = 0; i < 30 && vm.wait == Wait::Battle; ++i) {
         keyPress(bApp, btn::kA);
         for (int j = 0; j < 100 && bApp.lastView().battle.playback.active; ++j) {
           const auto &playback = bApp.lastView().battle.playback;
-          if (playback.terminal && playback.line.find("EXP+") != std::string::npos)
+          if (playback.terminal && playback.line.find(xp) != std::string::npos)
             sawReward = true;
           keyPress(bApp, btn::kA);
         }
@@ -1483,9 +2020,15 @@ int main() try {
       keyPress(bApp, btn::kX);
       const auto &report = bApp.lastView();
       check(report.previousBattle && !report.battle.active && !report.backlogLines.empty() &&
-                report.backlogLines[0].find("EXP+") != std::string::npos &&
+                report.backlogLines[0].find(xp) != std::string::npos &&
                 report.backlogLines[0].find("HP -") != std::string::npos,
             "final hit and rewards survive into dialogue");
+      check(Layout::kLastBattle.x + Layout::kLastBattle.w <= Layout::kFooterRect.x, "backlog hit boxes separate");
+      touchAt(bApp, TouchPhase::Down, 50, 222);
+      check(bApp.lastView().pressed.is(Control::History), "report switch highlights");
+      touchAt(bApp, TouchPhase::Hold, 50, 170);
+      touchAt(bApp, TouchPhase::Up, 50, 222);
+      check(bApp.lastView().previousBattle, "report drag stays cancelled");
       tap(bApp, Layout::kLastBattle);
       check(!bApp.lastView().previousBattle && vm.token == afterWin, "back to same story page");
       keyPress(bApp, btn::kB);
@@ -1508,7 +2051,52 @@ int main() try {
     check(svL.language == cycleLanguage(beforeL) && app.vm().token == tokBefore,
           "same-frame L+A only switches language without triggering A");
 
+    {
+      PresentationApp pen(boot, pages, ident, strings, 42, n3ds);
+      check(pen.loadSlot(slots, anns, 0, true).ok, "map notes fixture");
+      auto &v = pen.vm();
+      v.enterMapClean(12, 16, 26);
+      auto fixed = v.mapInstanceId;
+      v.enterMapClean(51, 1, 1);
+      auto random = v.mapInstanceId;
+      v.enterMapClean(12, 16, 26);
+      check(v.mapInstanceId == fixed, "fixed map retains instance across visits");
+      v.enterMapClean(51, 1, 1);
+      check(v.mapInstanceId != random, "regenerated dungeon gets fresh instance");
+      v.enterMapClean(12, 16, 26);
+      v.show.camera.y = -32;
+      keyPress(pen, btn::kY);
+      keyPress(pen, btn::kX);
+      keyPress(pen, btn::kR);
+      touchAt(pen, TouchPhase::Down, 125, 90);
+      touchAt(pen, TouchPhase::Up, 150, 90);
+      check(!pen.lastView().inkHidden && !pen.annotations().totalStrokes(), "hidden line only reveals ink");
+      touchAt(pen, TouchPhase::Down, 125, 90);
+      touchAt(pen, TouchPhase::Up, 150, 90);
+      const auto &view = pen.lastView();
+      check(view.annotations.size() == 1 &&
+            view.annotations.front().points.front().wy == view.seenBounds.minWy + 90,
+            "11060 camera offset applied to pen");
+      touchAt(pen, TouchPhase::Down, 18, 20);
+      touchAt(pen, TouchPhase::Up, 18, 20);
+      touchAt(pen, TouchPhase::Down, 120, 120);
+      touchAt(pen, TouchPhase::Up, 120, 120);
+      check(pen.lastView().annotations.back().label == "?", "stamp from toolbar");
+      v.enterMapClean(23, 1, 1);
+      MemSlots archive;
+      MemAnns ink;
+      check(pen.saveSlot(archive, ink, 1, 20).ok, "save on different map");
+      auto loaded = pen.loadSlot(archive, ink, 1, true);
+      v.enterMapClean(12, 16, 26);
+      auto notes = pen.annotations().strokesFor(12, v.mapInstanceId, loaded.generation);
+      check(loaded.ok && notes.size() == 2 && notes.back().label == "?", "fixed stamps survive off-map save");
+    }
     // Map touch expand + annotation clipping + random instance isolation + corrupt sidecar test
+    app.displayNotice("Notice");
+    app.step({});
+    tap(app, Layout::kGuide);
+    check(app.lastView().mode == SceneMode::Explore, "banner suppresses hidden guide");
+    for (int i = 0; i < 152; ++i) app.step({});
     tap(app, Layout::kGuide);
     check(app.lastView().guideOpen && app.lastView().mode == SceneMode::Backlog, "touch guide");
     keyPress(app, btn::kSelect);
@@ -1619,6 +2207,16 @@ int main() try {
     check(app.preferences().language == Language::Bilingual &&
               app.preferences().fontSize == 16,
           "loadSlot preserves user preferences");
+    anns.throwOnAccess = true;
+    const int gold = app.vm().w.gold;
+    auto written = app.saveSlot(slots, anns, 0, 110);
+    check(written.ok && written.sidecarStatus == SidecarStatus::IoError &&
+              written.generation == saveRes.generation + 1, "annotation failure hid committed save");
+    app.vm().w.gold = gold + 1;
+    auto loaded = app.loadSlot(slots, anns, 0, false, true);
+    check(loaded.ok && loaded.sidecarStatus == SidecarStatus::IoError &&
+              loaded.generation == written.generation && app.vm().w.gold == gold &&
+              !app.annotations().totalStrokes(), "annotation failure blocked valid save");
   }
 
   // 6. Observation Equivalence Test:

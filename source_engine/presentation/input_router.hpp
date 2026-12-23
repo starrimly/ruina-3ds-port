@@ -86,6 +86,7 @@ class InputRouter {
   bool requireTouchRelease_ = false;
   bool touchOriginValid_ = false;
   bool scrolling_ = false;
+  SceneMode repeatMode_ = SceneMode::Title;
   int repeatDir_ = -1;
   unsigned repeatDelay_ = 0;
   U repeatMapInstance_ = 0;
@@ -93,6 +94,7 @@ class InputRouter {
   SceneMode originMode_{};
   U originSession_ = 0, originToken_ = 0, originLayout_ = 0;
   int touchDownX_ = -1, touchDownY_ = -1;
+  VisibleWorldRect touchDownBounds_{};
   int lastHeldX_ = -1, lastHeldY_ = -1;
 
   // Map touch path state
@@ -112,6 +114,8 @@ class InputRouter {
   int previewId_ = -1;
   int pendingAction_ = 0; // core battle action: 0 Attack, 1 Guard, 2 Escape, 3 Skill, 4 Item
   int previewTarget_ = -1;
+  bool finalBlockedStep_ = false;
+  int armedCommand_ = -1, armedRow_ = -1;
   int armedEnemy_ = -1;
 
   // Annotation active drag points
@@ -124,6 +128,10 @@ class InputRouter {
 public:
   const std::vector<WorldPoint> &strokePreview() const { return activeStrokePts_; }
   bool drawingStroke() const { return touchOriginValid_ && !activeStrokePts_.empty(); }
+  bool languageRelease(const InputFrame &f) const {
+    return f.touchPhase == TouchPhase::Up && pressed().is(Control::Language) &&
+           press_.bounds.contains(f.tx >= 0 ? f.tx : lastHeldX_, f.ty >= 0 ? f.ty : lastHeldY_);
+  }
   Press pressed() const { return touchOriginValid_ && !scrolling_ ? press_ : Press{}; }
   void notifyResume() {
     repeatDir_ = -1;
@@ -141,6 +149,7 @@ public:
   }
 
   void resetBattleSelection() {
+    armedCommand_ = armedRow_ = -1;
     commandFocus_ = 0;
     selectingSkill_ = false;
     selectingItem_ = false;
@@ -172,7 +181,7 @@ public:
                U sessionGen, bool mapExpanded, bool annotationWriting,
                PenTool annotationTool, bool messageRevealed,
                std::vector<WorldPoint> *outFinishedStroke = nullptr,
-               const MenuView *menu = nullptr);
+               const MenuView *menu = nullptr, const SceneView *displayed = nullptr);
 };
 
 } // namespace ruina::pres

@@ -32,6 +32,16 @@ int upperIndex(int id, const std::map<std::pair<int, int>, int> &tiles) {
 }
 } // namespace
 
+bool VM::counterAt(int x, int y) const {
+  auto info = boot.get(30000 + w.map);
+  const U width = word(info), height = word(info,4);
+  if (U(x)>=width || U(y)>=height) return false;
+  auto data = boot.get(60000 + w.map);
+  U pos = 306 + 2*(x+y*width+width*height);
+  int raw = uint8_t(data[pos]) + 256*uint8_t(data[pos+1]);
+  return (uint8_t(data[upperIndex(raw,w.tiles)]) & 0x40) != 0;
+}
+
 bool VM::passable(U x, U y, int bit) {
   auto info = boot.get(30000 + w.map), data = boot.get(60000 + w.map);
   U width = word(info), height = word(info, 4), cells = width * height;
@@ -113,6 +123,19 @@ int VM::startAuto() {
     }
   }
   return 0;
+}
+
+std::pair<int, int> VM::cameraOrigin(bool walking) const {
+  const auto [mw, mh] = mapDimensions();
+  const auto &cam = show.camera;
+  const int right = std::max(0, int(mw) - 20) * 16;
+  const int bottom = std::max(0, int(mh) - 15) * 16;
+  const int x = ((cam.lockX < 0 ? int(w.x) : cam.lockX) - 10) * 16;
+  const int y = ((cam.lockY < 0 ? int(w.y) : cam.lockY) - 7) * 16;
+  if (walking && show.walk.left && cam.lockX < 0 && cam.lockY < 0 && !cam.x && !cam.y)
+    return {std::clamp(x + show.walk.x(), 0, right), std::clamp(y + show.walk.y(), 0, bottom)};
+  return {std::clamp(std::clamp(x, 0, right) + cam.x, 0, right),
+          std::clamp(std::clamp(y, 0, bottom) + cam.y, 0, bottom)};
 }
 
 std::pair<U, U> VM::mapDimensions() const {
@@ -425,7 +448,7 @@ std::vector<VisibleEventInfo> VM::visibleEvents() const {
     if (a(9) &&
         std::find(w.party.begin(), w.party.end(), a(9)) == w.party.end())
       continue;
-    if (a(10) && !w.items.at(a(10)))
+    if (a(10) && !partyHasItem(a(10)))
       continue;
     if (a(12) >= 0 && w.timers[0].frames > a(12) * 60)
       continue;
@@ -437,13 +460,10 @@ std::vector<VisibleEventInfo> VM::visibleEvents() const {
       y = moved->second.second;
     }
     U trig = word(row, 12), layer = word(row, 16), pg = word(row, 20);
-    // Expose active non-hidden events (action/touch/visual sprites); hidden pages never appear.
-    if (pg != 0 && trig <= 2) {
-      out.push_back({evId, x, y, trig, layer, pg, trig == 0});
-    } else if (layer == 1 || pg == 0) {
-      // Include active sprite-only / blocking pages (renderer filters to non-empty charName).
-      out.push_back({evId, x, y, trig, layer, pg, false});
-    }
+    // Trigger type controls interaction, not graphics. Even automatic pages
+    // and pages without commands can have a visible sprite.
+    out.push_back({evId, x, y, trig, layer, pg, pg != 0 && trig == 0,
+                   U((i - offset) / 52 + 1)});
   }
   return out;
 }
@@ -493,6 +513,7 @@ const MapVisualInfo &VM::mapVisualInfo(U mapId) const {
       ev.dir = uint8_t(b[off + 8]);
       ev.pattern = uint8_t(b[off + 9]);
       ev.translucent = b[off + 10] != 0;
+      ev.animation = uint8_t(b[off + 11]);
       ev.charIndex = int32_t(word(b, off + 12));
       off += 16;
       if (!readStr(b, off, ev.charName))
@@ -979,7 +1000,7 @@ bool VM::explore(Input in, U fieldSwitch) {
     if (a(9) &&
         std::find(w.party.begin(), w.party.end(), a(9)) == w.party.end())
       continue;
-    if (a(10) && !w.items.at(a(10)))
+    if (a(10) && !partyHasItem(a(10)))
       continue;
     if (a(12) >= 0 && w.timers[0].frames > a(12) * 60)
       continue;
@@ -1034,11 +1055,7 @@ bool VM::explore(Input in, U fieldSwitch) {
           }
           return false;
         }
-      auto &step = show.walk;
-      step.dx = dx[in.dir];
-      step.dy = dy[in.dir];
-      step.duration = step.left = 5;
-      step.foot ^= 1;
+      show.walk.begin(dx[in.dir], dy[in.dir], in.key == 5);
       w.x = x;
       w.y = y;
       moved = true;
@@ -1061,6 +1078,14 @@ bool VM::explore(Input in, U fieldSwitch) {
       start(r);
       return true;
     }
+  }
+  if (in.confirm && counterAt(lookX,lookY)) {
+    for (auto &r : active)
+      if (word(r.raw,20) && word(r.raw,12)==0 && word(r.raw,16)==1 &&
+          r.x == lookX+fx[w.dir] && r.y == lookY+fy[w.dir]) {
+        start(r);
+        return true;
+      }
   }
   return false;
 }

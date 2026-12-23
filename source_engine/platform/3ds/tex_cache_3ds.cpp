@@ -93,7 +93,7 @@ void TexCache3DS::flushRetired(bool forceAll) {
   size_t writeIdx = 0;
   for (size_t i = 0; i < retired_.size(); ++i) {
     RetiredTex &r = retired_[i];
-    if (forceAll || currentFrame_ >= r.retireFrame + 2) {
+    if (forceAll || currentFrame_ > r.retireFrame) {
       if (r.t3x)
         Tex3DS_TextureFree(r.t3x);
       C3D_TexDelete(&r.tex);
@@ -124,7 +124,7 @@ void TexCache3DS::clear() {
 }
 
 void TexCache3DS::evictIfNeeded(size_t incoming) {
-  while (!lru_.empty() && curBytes_ + incoming > maxBytes_) {
+  while (!lru_.empty() && curBytes_ + retiredBytes_ + incoming > maxBytes_) {
     // Walk from oldest (back) to find an entry not referenced during the current frame.
     bool evictedAny = false;
     for (auto it = lru_.end(); it != lru_.begin();) {
@@ -151,6 +151,7 @@ void TexCache3DS::evictIfNeeded(size_t incoming) {
     }
     if (!evictedAny)
       break;
+    flushRetired(false);
   }
   // Old entries already beyond their DMA safety window can be freed
   // before the next linear allocation, even on a cold scene transition.
@@ -209,7 +210,9 @@ const TexEntry *TexCache3DS::get(const std::string &category, const std::string 
   if (!readBinaryFile(iit->second.relPath.c_str(), raw))
     return nullptr;
 
-  // All shipped textures are RGBA8, padded by tex3ds to powers of two.
+  // tex3ds header: two-byte subtexture count, dimensions, pixel format.
+  if (raw.size() < 5 || (raw[3] != 0 && raw[3] != 3))
+    return nullptr;
   // Make room before importing instead of after the peak allocation.
   auto extent = [](size_t n) {
     size_t size = 8;
@@ -217,8 +220,10 @@ const TexEntry *TexCache3DS::get(const std::string &category, const std::string 
       size *= 2;
     return size;
   };
-  const size_t predicted = extent(iit->second.w) * extent(iit->second.h) * 4;
+  const size_t predicted = extent(iit->second.w) * extent(iit->second.h) * (raw[3] == 3 ? 2 : 4);
   evictIfNeeded(predicted);
+  if (residentBytes() + predicted > maxBytes_)
+    return nullptr;
   TexEntry entry;
   entry.t3x = Tex3DS_TextureImport(raw.data(), raw.size(), &entry.tex, nullptr, false);
   if (!entry.t3x)
@@ -239,6 +244,11 @@ const TexEntry *TexCache3DS::get(const std::string &category, const std::string 
   iit->second.failedFrame = 0;
   if (entry.ramBytes > predicted)
     evictIfNeeded(entry.ramBytes);
+  if (residentBytes() + entry.ramBytes > maxBytes_) {
+    Tex3DS_TextureFree(entry.t3x);
+    C3D_TexDelete(&entry.tex);
+    return nullptr;
+  }
   lru_.emplace_front(key, entry);
   cacheMap_[key] = lru_.begin();
   curBytes_ += entry.ramBytes;
@@ -260,7 +270,7 @@ Tex3DS_SubTexture TexCache3DS::subRect(const TexEntry &e, int x, int y, int w, i
   // Atlas neighbours can be opaque ink beside a transparent or paper tile.
   // Inset just the UV boundaries by 1/16 texel. At native resolution
   // every pixel still selects the same nearest texel, including the edges.
-  const float u = w == 16 && h == 16 ? 0.0625f : 0.0f;
+  const float u = w == h && (w == 8 || w == 16) ? 0.0625f : 0.0f;
   sub.left = e.baseSub.left + du * ((float(x) + u) / bw);
   sub.right = e.baseSub.left + du * ((float(x + w) - u) / bw);
   sub.top = e.baseSub.top + dv * ((float(y) + u) / bh);

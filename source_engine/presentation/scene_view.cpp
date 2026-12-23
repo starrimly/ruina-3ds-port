@@ -130,21 +130,19 @@ VisibleWorldRect ViewportTransform::computeSeenBounds(U mapW, U mapH, U playerX,
   return {minTx * 16, minTy * 16, maxTx * 16 + 15, maxTy * 16 + 15};
 }
 
-bool ViewportTransform::bottomTouchToWorldTile(int tx, int ty, U mapW, U mapH,
-                                               U playerX, U playerY,
+VisibleWorldRect ViewportTransform::mapBounds(const VM &vm, bool walking) {
+  auto [mw, mh] = vm.mapDimensions();
+  auto [x, y] = vm.cameraOrigin(walking);
+  return {x, y, x + std::min(int(mw), 20) * 16 - 1, y + std::min(int(mh), 15) * 16 - 1};
+}
+
+bool ViewportTransform::bottomTouchToWorldTile(int tx, int ty, const VisibleWorldRect &seen,
                                                int &outTileX, int &outTileY) {
   if (tx < 0 || tx >= kBottomWidth || ty < 0 || ty >= kBottomHeight ||
-      mapW == 0 || mapH == 0)
+      seen.minWx + tx > seen.maxWx || seen.minWy + ty > seen.maxWy)
     return false;
-  VisibleWorldRect seen = computeSeenBounds(mapW, mapH, playerX, playerY);
-  int originTx = seen.minWx / 16;
-  int originTy = seen.minWy / 16;
-  int wx = originTx + tx / 16;
-  int wy = originTy + ty / 16;
-  if (wx < 0 || wx >= int(mapW) || wy < 0 || wy >= int(mapH))
-    return false;
-  outTileX = wx;
-  outTileY = wy;
+  outTileX = (seen.minWx + tx) / 16;
+  outTileY = (seen.minWy + ty) / 16;
   return true;
 }
 
@@ -158,8 +156,7 @@ std::string ViewportTransform::portraitSheet(const VM &vm) {
 }
 
 Rect ViewportTransform::penRect(const VM &vm) {
-  auto [mw, mh] = vm.mapDimensions();
-  auto bounds = computeSeenBounds(mw, mh, vm.w.x, vm.w.y);
+  auto bounds = mapBounds(vm);
   auto events = vm.visibleEvents();
   for (Rect r : {Rect{8, 6, 66, 26}, Rect{246, 6, 66, 26},
                  Rect{8, 208, 66, 26}, Rect{246, 208, 66, 26}}) {
@@ -175,6 +172,46 @@ Rect ViewportTransform::penRect(const VM &vm) {
   }
   // All corners occupied. Leave the full map usable and keep the X shortcut.
   return {};
+}
+
+Effect resultMusic(const VM &vm, bool gameOver) {
+    Effect systemMusic;
+    auto def = gameOver ? media::gameover : media::battle_end;
+    systemMusic = {11510,def.name,{0,def.volume,def.tempo,def.balance}};
+    auto it = vm.w.settings.find(gameOver ? 1066006 : 1066001);
+    if (it != vm.w.settings.end() && it->second.args.size() >= 5) {
+      systemMusic = it->second;
+      systemMusic.args.erase(systemMusic.args.begin());
+    }
+    return systemMusic;
+}
+
+void sceneMusic(SceneView &sv,const VM &vm,SceneMode mode,bool gameOver) {
+  sv.bgmName.clear();
+  sv.bgmFadeMs = 0;
+  sv.bgmVolume = sv.bgmTempo = 100;
+  sv.bgmBalance = 50;
+  Effect systemMusic{};
+  bool victory = vm.show.victory && !vm.fight.active && mode != SceneMode::Title;
+  if (gameOver || victory) {
+    systemMusic = resultMusic(vm,gameOver);
+  }
+  const auto &music = gameOver || victory ? systemMusic : vm.fight.active ? vm.fight.music : vm.w.bgm;
+  if (mode == SceneMode::Title && !gameOver) {
+    sv.bgmName = vm.systemVisualInfo().titleMusic;
+  } else if (!music.text.empty()) {
+    sv.bgmName = (music.text == "(OFF)") ? "" : music.text;
+    if (music.args.size() >= 4) {
+      sv.bgmFadeMs = music.args[0];
+      sv.bgmVolume = music.args[1];
+      sv.bgmTempo = music.args[2];
+      sv.bgmBalance = music.args[3];
+    }
+  } else if (vm.fight.active) {
+    sv.bgmName = vm.systemVisualInfo().battleMusic;
+  } else if (vm.w.map) {
+    sv.bgmName = vm.mapVisualInfo(vm.w.map).bgmName;
+  }
 }
 
 SceneView buildSceneView(const VM &vm, const BilingualStore &store,
@@ -242,28 +279,13 @@ SceneView buildSceneView(const VM &vm, const BilingualStore &store,
       sv.skills = int(vm.w.actors.at(vm.w.hero()).skills.size());
   }
   sv.canSave = vm.w.canSave;
-  const auto &cam = vm.show.camera;
-  sv.seenBounds = ViewportTransform::computeSeenBounds(sv.mapWidth, sv.mapHeight,
-      cam.lockX < 0 ? sv.playerX : U(cam.lockX), cam.lockY < 0 ? sv.playerY : U(cam.lockY));
-  auto shift = [](int &lo, int &hi, int delta, int extent) {
-    const int amount = std::clamp(delta, -lo, std::max(0, extent - 1 - hi));
-    lo += amount;
-    hi += amount;
-  };
-  shift(sv.seenBounds.minWx, sv.seenBounds.maxWx, cam.x, int(sv.mapWidth)*16);
-  shift(sv.seenBounds.minWy, sv.seenBounds.maxWy, cam.y, int(sv.mapHeight)*16);
+  const bool walking = mode == SceneMode::Explore || mode == SceneMode::MapExpanded;
+  sv.seenBounds = ViewportTransform::mapBounds(vm, walking);
   const auto &step = vm.show.walk;
-  if (step.left && cam.lockX < 0 && !cam.x && !cam.y && mode == SceneMode::Explore) {
-    auto before = ViewportTransform::computeSeenBounds(sv.mapWidth, sv.mapHeight,
-        int(sv.playerX)-step.dx, int(sv.playerY)-step.dy);
-    const int n = step.left - 1;
-    sv.playerOffsetX = -16 * step.dx * n / step.duration;
-    sv.playerOffsetY = -16 * step.dy * n / step.duration;
-    if (n) sv.playerPattern = step.foot * 2;
-    shift(sv.seenBounds.minWx,sv.seenBounds.maxWx,
-          (before.minWx-sv.seenBounds.minWx)*n/step.duration, int(sv.mapWidth)*16);
-    shift(sv.seenBounds.minWy,sv.seenBounds.maxWy,
-          (before.minWy-sv.seenBounds.minWy)*n/step.duration, int(sv.mapHeight)*16);
+  if (walking && step.left > 1) {
+    sv.playerOffsetX = step.x();
+    sv.playerOffsetY = step.y();
+    sv.playerPattern = step.foot * 2;
   }
   // Only expose active, non-hidden events inside the current seen viewport.
   for (const auto &ev : vm.visibleEvents()) {
@@ -384,18 +406,19 @@ SceneView buildSceneView(const VM &vm, const BilingualStore &store,
     es.x = ev.x;
     es.y = ev.y;
     es.layer = uint8_t(ev.layer);
-    for (const auto &pv : mapVis.pageVisuals) {
+    if (ev.visualRow && ev.visualRow <= mapVis.pageVisuals.size()) {
+      const auto &pv = mapVis.pageVisuals[ev.visualRow - 1];
       if (pv.eventId == ev.id && pv.pageId == ev.pageId) {
         es.dir = pv.dir;
         es.pattern = pv.pattern;
+        es.cycle = pv.animation == 3;
         es.translucent = pv.translucent;
         es.charIndex = pv.charIndex;
         es.charName = pv.charName;
-        break;
       }
     }
     if (auto it = vm.show.actors.find(ev.id); it != vm.show.actors.end() &&
-        (!it->second.page || it->second.page == ev.pageId)) {
+        (!it->second.visualRow || it->second.visualRow == ev.visualRow)) {
       const auto &m = it->second;
       if (m.graphic > 0) {
         const auto &graphic = media::routes[m.graphic - 1];
@@ -410,13 +433,30 @@ SceneView buildSceneView(const VM &vm, const BilingualStore &store,
         if (m.animate) es.pattern = m.left > m.duration / 2 ? 0 : 2;
       }
     }
-    // Only push sprites that actually have a character graphic (never leak invisible events!)
-    if (!es.charName.empty()) {
+    if (es.opacity > 0 && (!es.charName.empty() || (es.tileId() && !sv.chipsetName.empty()))) {
+      // Only the two original marker sheets use these six-pixel symbols.
+      // Some are offset four pixels from the cell centre by their direction.
+      const bool first = es.charName == "廃都キャラクター";
+      const bool second = es.charName == "廃都キャラクター2";
+      const bool dot = (first && (es.charIndex == 1 || es.charIndex == 2)) ||
+                       (second && es.charIndex >= 0 && es.charIndex <= 5);
+      es.cycle = es.cycle && dot;
+      if (dot && es.dir < 4) {
+        es.marker = second && es.charIndex <= 1 ? EventSpriteView::Marker::Alert
+                                                : EventSpriteView::Marker::Dot;
+        const bool offset = es.charIndex % 2 == 0;
+        static constexpr int dx[] = {0, 4, 0, -4}, dy[] = {-4, 0, 4, 0};
+        es.markerX = 8 + (offset ? dx[es.dir] : 0);
+        es.markerY = 6 + (offset ? dy[es.dir] : 0);
+      }
       // Match the action key in VM::explore. Do not hint at invisible events.
       static constexpr int dx[] = {0, 1, 0, -1}, dy[] = {-1, 0, 1, 0};
       int dir = std::clamp(sv.playerDir, 0, 3);
       if (ev.actionable && ev.x == int(sv.playerX) + (ev.layer == 1 ? dx[dir] : 0) &&
           ev.y == int(sv.playerY) + (ev.layer == 1 ? dy[dir] : 0))
+        sv.canInvestigate = true;
+      if (ev.actionable && ev.layer == 1 && ev.x == int(sv.playerX)+2*dx[dir] &&
+          ev.y == int(sv.playerY)+2*dy[dir] && vm.counterAt(ev.x-dx[dir],ev.y-dy[dir]))
         sv.canInvestigate = true;
       sv.eventSprites.push_back(std::move(es));
     }
@@ -465,33 +505,7 @@ SceneView buildSceneView(const VM &vm, const BilingualStore &store,
     }
   }
 
-  Effect systemMusic{};
-  bool victory = vm.show.victory && !vm.fight.active && mode != SceneMode::Title;
-  if (sv.gameOver || victory) {
-    auto def = sv.gameOver ? media::gameover : media::battle_end;
-    systemMusic = {11510,def.name,{0,def.volume,def.tempo,def.balance}};
-    auto it = vm.w.settings.find(sv.gameOver ? 1066006 : 1066001);
-    if (it != vm.w.settings.end() && it->second.args.size() >= 5) {
-      systemMusic = it->second;
-      systemMusic.args.erase(systemMusic.args.begin());
-    }
-  }
-  const auto &music = sv.gameOver || victory ? systemMusic : vm.fight.active ? vm.fight.music : vm.w.bgm;
-  if (mode == SceneMode::Title && !sv.gameOver) {
-    sv.bgmName = sysVis.titleMusic;
-  } else if (!music.text.empty()) {
-    sv.bgmName = (music.text == "(OFF)") ? "" : music.text;
-    if (music.args.size() >= 4) {
-      sv.bgmFadeMs = music.args[0];
-      sv.bgmVolume = music.args[1];
-      sv.bgmTempo = music.args[2];
-      sv.bgmBalance = music.args[3];
-    }
-  } else if (vm.fight.active) {
-    sv.bgmName = sysVis.battleMusic;
-  } else if (!mapVis.bgmName.empty()) {
-    sv.bgmName = mapVis.bgmName;
-  }
+  sceneMusic(sv,vm,mode,sv.gameOver);
   // Pure mode zeroes extra stereo parallax on the rendered view without mutating prefs.
   sv.stereo = stereo;
   if (prefs.pureMode) {
@@ -578,6 +592,10 @@ SceneView buildSceneView(const VM &vm, const BilingualStore &store,
       pm.name = nit->second;
     } else {
       pm.name = store.resolveLabel(nit->second, prefs.language);
+      if (prefs.language == Language::Bilingual) {
+        const auto sep = pm.name.rfind(" / ");
+        if (sep != std::string::npos) pm.shortName = pm.name.substr(sep + 3);
+      }
     }
     std::string rawTitle = vm.actorTitle(id);
     if (!rawTitle.empty()) {

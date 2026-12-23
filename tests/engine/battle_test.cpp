@@ -112,6 +112,28 @@ int events(const VM &vm, BattleLogEvent::Kind kind) {
 void mechanics(const VM &base) {
   using Kind = BattleLogEvent::Kind;
   int id = base.w.hero();
+  for (U troop : {307u, 265u, 149u, 167u}) {
+    for (int hp : {1, 49, 0}) {
+      VM vm = base;
+      vm.fight.troop = troop;
+      vm.fight.ranPages = {0, 2, 3};
+      const size_t page = troop == 265 ? 3 : 1;
+      vm.fight.ranPages.erase(page);
+      vm.w.sw(159) = 1;
+      vm.fight.foes.resize(9, vm.fight.foes.front());
+      auto &target = vm.fight.foes[troop == 265 ? 7 : 0];
+      target.hp = hp;
+      target.maxHp = 5000;
+      // Returning from an event causes the normal troop-page dispatcher to run.
+      vm.fight.baseStack = vm.stack.size();
+      Archive events(pages, "RUEVENT", ident);
+      vm.stack.push_back({1, U(parse(events.get(1)).size())});
+      vm.wait = Wait::Run;
+      vm.tick();
+      check(bool(vm.fight.ranPages.count(page)) == (hp == 0),
+            "zero HP page fired for a live enemy or missed death");
+    }
+  }
   {
     VM vm = base;
     vm.w.party = {id,17};
@@ -123,6 +145,61 @@ void mechanics(const VM &base) {
           std::any_of(vm.fight.turnLogs.begin(),vm.fight.turnLogs.end(),[](const auto &event) {
             return event.actorId == 17 && (event.kind == Kind::ActorAttack || event.kind == Kind::ActorSkill);
           }), "Darim must act without a manual command");
+  }
+  // R34-05. Give guests the specified Japanese learnings, enough MP,
+  // and a durable enemy so a one-hit kill cannot outweigh support.
+  for (int guest : {105, 17, 18, 106, 107, 114, 115, 116, 101}) {
+    VM vm = base;
+    vm.w.party = {id, guest};
+    auto &ally = vm.w.actors.at(id);
+    auto &actor = vm.w.actors.at(guest);
+    actor.values[3] = actor.values[5] = 100;
+    ally.values[3] = 0;
+    ally.values[5] = 60;
+    auto &foe = vm.fight.foes.front();
+    foe.hp = foe.maxHp = 9000;
+    auto expectSkill = [&](int skill) {
+      actor.skills = {skill};
+      auto plan = vm.guestPlan(guest);
+      check(plan.action == 3 && plan.id == skill, ("guest ignored support skill " + std::to_string(skill)).c_str());
+      return plan.target;
+    };
+    if (guest == 105) {
+      expectSkill(301);
+      expectSkill(281);
+      for (int pid : vm.w.party) vm.fight.modifiers[pid].stats[1] = 999;
+      check(vm.guestPlan(guest).action == 0, "defence already capped");
+    } else if (guest == 17) {
+      check(expectSkill(44) == 0, "restore depleted ally MP");
+      ally.values[3] = 60;
+      check(vm.guestPlan(guest).action == 0, "MP already full");
+    } else if (guest == 18) {
+      ally.states.insert(2);
+      expectSkill(33);
+      ally.states.clear();
+      check(vm.guestPlan(guest).action == 0, "avoid redundant cure");
+      expectSkill(292);
+    } else if (guest == 101) {
+      ally.values[2] = 0;
+      ally.states.insert(1);
+      check(expectSkill(37) == 0, "revive a fallen ally");
+    } else {
+      expectSkill(guest == 106 ? 293 : guest == 107 ? 291 : guest == 114 ? 384 :
+                  guest == 115 ? 381 : 294);
+    }
+  }
+  for (int pid : {17, id}) {
+    VM vm = base;
+    vm.w.party = {pid};
+    if (pid == id) vm.w.actors.at(pid).states.insert(9);
+    vm.fight.actorIdx = 1;
+    vm.fight.preemptive = true;
+    vm.fight.escape = 0;
+    command(vm, 2);
+    check(!vm.fight.round && vm.fight.active, "escape permission still required");
+    vm.fight.escape = 1;
+    command(vm, 2);
+    check(vm.fight.settled && vm.w.escapeCount == 1, "party escape with no manual actor");
   }
   // Troop 258 restores its own HP until switch 160 turns ON. The third
   // parameter of command 13310 selects OFF (1) or ON (0).
@@ -159,11 +236,20 @@ void mechanics(const VM &base) {
     command(release, 0);
     check(!release.fight.foes[0].states.count(8) &&
           !release.fight.foes[0].stateTurns.count(8), "damage release removes sleep and age");
+    for (int stun : {9, 10, 34}) {
+      VM skipped = fixture;
+      skipped.fight.foes[0].states = {stun};
+      command(skipped, 1);
+      check(skipped.fight.foes[0].states.count(stun), "preemptive round consumed enemy stun");
+      settle(skipped);
+      command(skipped, 1);
+      check(!skipped.fight.foes[0].states.count(stun), "stun outlasted enemy action");
+    }
     VM physical = fixture;
     physical.w.actors.at(id).skills.insert(119);
     command(physical, 3, 119);
-    // 35 + 100*10/20 - 10*10/40 = 83, variance -2, slash rank B = 150%.
-    check(physical.fight.out == 121 && physical.fight.foes[0].hp == 878,
+    // 35 + 100*10/20 - 10*10/40 = 83, variance +4 (seed 1, third draw modulo 9), slash rank B = 150%.
+    check(physical.fight.out == 130 && physical.fight.foes[0].hp == 869,
           "skill physical coefficient, variance, slash rank and flooring");
     VM critical = fixture;
     critical.w.seed = 8; // hit 7, variance 109%, bonus critical roll 133/3000
@@ -548,6 +634,8 @@ int main() try {
     cast(280);
     check(vm.battleActorStat(id, 6) == original * 2 && hero.values[6] == raw &&
           hero.values[3] == 79 && foe.hp == 94, "attack buff, poison and cost");
+    check(vm.fight.turnLogs.back().foeIndex == 0 && vm.fight.turnLogs.back().value == 6,
+          "poison loss missing from battle log");
     hero.states.insert(26);
     check(vm.battleActorStat(id, 6) == original, "attack penalty");
     hero.states.clear();

@@ -10,15 +10,15 @@
   <img alt="3DS and 2DS" src="https://img.shields.io/badge/Nintendo-3DS_%2F_2DS-923F35?style=flat-square">
   <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B17-libctru_%2B_Citro2D-415D62?style=flat-square">
   <img alt="Japanese and Chinese" src="https://img.shields.io/badge/Text-JA_%2F_ZH_%2F_Dual-896439?style=flat-square">
-  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v1.0"><img alt="v1.0" src="https://img.shields.io/badge/Release-v1.0-C9A765?style=flat-square"></a>
+  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0"><img alt="v2.0" src="https://img.shields.io/badge/Release-v2.0-C9A765?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT code" src="https://img.shields.io/badge/Code-MIT-4B6449?style=flat-square"></a>
 </p>
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v1.0">Download v1.0</a> ·
-  <a href="docs/RELEASE_v1.0.md">Release notes</a> ·
+  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0">Download v2.0</a> ·
+  <a href="docs/RELEASE_v2.0.md">Release notes</a> ·
   <a href="docs/BUILD.md">Build guide</a> ·
   <a href="translations/README.md">Chinese text</a> ·
   <a href="https://www.freem.ne.jp/win/game/2037">Original game</a>
@@ -36,7 +36,7 @@ This unofficial port of **枯草章吉’s Ruina 廃都の物語**, based on Jap
 
 ## Start here
 
-1. Download [ruina-3ds-v1.0.cia](https://github.com/starrimly/ruina-3ds-port/releases/download/v1.0/ruina-3ds-v1.0.cia). Compare the file with [SHA256SUMS.txt](SHA256SUMS.txt).
+1. Download [ruina-3ds-v2.0.cia](https://github.com/starrimly/ruina-3ds-port/releases/download/v2.0/ruina-3ds-v2.0.cia). Compare the file with [SHA256SUMS.txt](SHA256SUMS.txt).
 2. If you played a test build, back up the entire `/ruina3ds/` folder on your SD card first. Put the CIA in `/cias/` and use your usual installer on a system already configured for homebrew.
 3. Highlight the icon in the HOME Menu to see the floating city and hear the short stereo theme. Start a new game or load a previous save. When upgrading, try an empty slot and reload it before replacing an older save.
 

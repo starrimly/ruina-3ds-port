@@ -1,14 +1,25 @@
 #include "storage_3ds.hpp"
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
+#include <memory>
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
+#include <filesystem>
+#else
+#include <unistd.h>
+#include <dirent.h>
 #endif
 #include <sys/stat.h>
 
 namespace ruina::platform3ds {
 
 namespace {
+
+constexpr size_t maxSaveBytes = 1024 * 1024;
+// Largest accepted v3 header + eight tab records + strokes (metadata, label, points) + CRC.
+constexpr size_t maxAnnotationBytes = 36 + 80 + 2048 * (12 + 24 + 1024 * 4) + 4;
 
 void mkDirSafe(const std::string &p) {
 #ifdef _WIN32
@@ -28,31 +39,26 @@ void Storage3DS::ensureDirs() const {
   mkDirSafe(rootDir_);
 }
 
-std::string Storage3DS::readFileBytes(const std::string &path, bool slot) const {
+std::string Storage3DS::readFileBytes(const std::string &path, size_t maxBytes) const {
   // SlotFiles reserves empty for absence. A short invalid header follows the
   // existing damage/recovery path without ever being treated as a free slot.
-  const auto invalid = [slot] { return slot ? std::string(1, 0) : std::string{}; };
-  FILE *f = std::fopen(path.c_str(), "rb");
+  const auto invalid = [] { return std::string(1, 0); };
+  std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(path.c_str(), "rb"), &std::fclose);
   // Power loss between moving the old file and promoting the verified temp.
   if (!f && errno == ENOENT)
-    f = std::fopen((path + ".bak").c_str(), "rb");
+    f.reset(std::fopen((path + ".bak").c_str(), "rb"));
   if (!f)
     return errno == ENOENT ? std::string{} : invalid();
-  std::string out;
-  char buf[4096];
-  while (true) {
-    size_t n = std::fread(buf, 1, sizeof(buf), f);
-    if (slot && out.size() + n > 1024 * 1024) {
-      std::fclose(f);
-      return invalid();
-    }
-    if (n > 0)
-      out.append(buf, n);
-    if (n < sizeof(buf))
-      break;
-  }
-  const bool failed = std::ferror(f) || out.empty();
-  if (std::fclose(f) != 0 || failed)
+  if (std::fseek(f.get(), 0, SEEK_END) != 0)
+    return invalid();
+  const long length = std::ftell(f.get());
+  if (length <= 0 || size_t(length) > maxBytes || std::fseek(f.get(), 0, SEEK_SET) != 0)
+    return invalid();
+  // One sequential SD read. Reject truncation and growth since the size check.
+  std::string out(size_t(length), '\0');
+  const bool failed = std::fread(out.data(), 1, out.size(), f.get()) != out.size() ||
+                      std::fgetc(f.get()) != EOF || std::ferror(f.get());
+  if (std::fclose(f.release()) != 0 || failed)
     return invalid();
   return out;
 }
@@ -68,6 +74,11 @@ bool Storage3DS::writeAtomicVerified(const std::string &path,
   if (!data.empty())
     written = std::fwrite(data.data(), 1, data.size(), f);
   bool ok = (written == data.size()) && (std::fflush(f) == 0);
+#ifdef _WIN32
+  ok = ok && _commit(_fileno(f)) == 0;
+#else
+  ok = ok && fsync(fileno(f)) == 0;
+#endif
   if (std::fclose(f) != 0)
     ok = false;
   if (!ok) {
@@ -75,7 +86,7 @@ bool Storage3DS::writeAtomicVerified(const std::string &path,
     return false;
   }
   // Read back temporary file before replacing destination to confirm SD integrity.
-  std::string verify = readFileBytes(tmp);
+  std::string verify = readFileBytes(tmp, data.size());
   if (verify != data) {
     std::remove(tmp.c_str());
     return false;
@@ -112,10 +123,18 @@ int64_t Storage3DS::modifiedTime(ruina::U slot, ruina::U generation) const {
   const auto ann = rootDir_ + "/slot_" + std::to_string(slot) + "_g" +
                    std::to_string(generation) + ".ann";
   if (FILE *f = std::fopen(ann.c_str(), "rb")) {
-    char buf[36];
-    size_t n = std::fread(buf, 1, sizeof(buf), f);
-    std::fclose(f);
-    if (auto time = pres::AnnotationStore::savedTime(Bytes(buf, n), slot, generation))
+    // The title already reads the timestamp. Reuse short, complete annotations
+    // from this same open file. Larger notes still take the normal bounded path.
+    char buf[1024];
+    const bool capture = title_ && title_->selected < 0 && slot < title_->slots.size();
+    size_t n = std::fread(buf, 1, capture ? sizeof(buf) : 36, f);
+    bool complete = n && std::feof(f) && !std::ferror(f);
+    if (!std::fclose(f) && capture && complete) {
+      auto &record = title_->slots[slot];
+      record.note.assign(buf, n);
+      record.noteGen = generation;
+    }
+    if (auto time = pres::AnnotationStore::savedTime(Bytes(buf, std::min(n, size_t(36))), slot, generation))
       return time;
   }
   auto path = slotPath(slot, generation);
@@ -126,33 +145,138 @@ int64_t Storage3DS::modifiedTime(ruina::U slot, ruina::U generation) const {
   return 0;
 }
 
+void Storage3DS::beginTitleScan() {
+  title_ = std::make_unique<TitleScan>();
+#ifdef __3DS__
+  // Avoid up to 24 failed SD opens, including the backup probes. Only trust
+  // a complete directory listing, and allow FAT case-insensitive filenames.
+  if (DIR *dir = opendir(rootDir_.c_str())) {
+    for (;;) {
+      errno = 0;
+      auto *entry = readdir(dir);
+      if (!entry) {
+        title_->listed = errno == 0;
+        break;
+      }
+      std::string name(entry->d_name);
+      for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (name.size() == 18 && name.compare(14, 4, ".bak") == 0) name.resize(14);
+      if (name.size() == 14 && name.compare(0, 5, "slot_") == 0 &&
+          name[5] >= '0' && name[5] <= '5' && name.compare(6, 2, "_g") == 0 &&
+          (name[8] == '0' || name[8] == '1') && name.compare(9, 5, ".ruin") == 0)
+        title_->present[2 * (name[5] - '0') + name[8] - '0'] = true;
+    }
+    if (closedir(dir)) title_->listed = false;
+  }
+#endif
+}
+
+void Storage3DS::keepContinueSlot(int slot) {
+  if (!title_) return;
+  // Never combine a cached generation with an uncached one.
+  if (slot < 0 || size_t(slot) >= title_->slots.size() || title_->slots[slot].valid != 3) {
+    dropTitleScan();
+    return;
+  }
+  title_->selected = slot;
+  for (int i = 0; i < int(title_->slots.size()); ++i)
+    if (i != slot) title_->slots[i] = {};
+}
+
 std::string Storage3DS::read(ruina::U slot, ruina::U generation) {
-  return readFileBytes(slotPath(slot, generation), true);
+  const unsigned side = generation & 1;
+  if (title_ && title_->selected >= 0) {
+    if (int(slot) == title_->selected && slot < title_->slots.size()) {
+      auto &snapshot = title_->slots[slot];
+      if (snapshot.valid & (1u << side)) {
+        auto data = std::move(snapshot.data[side]);
+        snapshot.valid &= ~(1u << side);
+        if (!snapshot.valid && snapshot.note.empty()) dropTitleScan();
+        return data;
+      }
+    }
+    dropTitleScan();
+  }
+  const bool absent = title_ && title_->listed && slot < title_->slots.size() &&
+                      !title_->present[2 * slot + side];
+  auto data = absent ? std::string{} : readFileBytes(slotPath(slot, generation), maxSaveBytes);
+  if (title_ && slot < title_->slots.size() && data.size() <= title_->remaining) {
+    auto &snapshot = title_->slots[slot];
+    snapshot.data[side] = data;
+    snapshot.valid |= 1u << side;
+    title_->remaining -= data.size();
+  }
+  return data;
+}
+
+bool Storage3DS::clearDamaged(ruina::U slot, ruina::U side) {
+  dropTitleScan();
+  const auto path = slotPath(slot, side);
+  return (std::remove((path + ".bak").c_str()) == 0 || errno == ENOENT) &&
+         (std::remove(path.c_str()) == 0 || errno == ENOENT);
 }
 
 bool Storage3DS::replace(ruina::U slot, ruina::U generation, ruina::Bytes data) {
-  return writeAtomicVerified(slotPath(slot, generation), data);
+  dropTitleScan();
+  return !data.empty() && data.size() <= maxSaveBytes &&
+         writeAtomicVerified(slotPath(slot, generation), data);
 }
 
 std::string Storage3DS::readSidecar(ruina::U slot, ruina::U generation) {
+  if (title_ && title_->selected >= 0) {
+    auto cache = std::move(title_);
+    const auto &snap = cache->slots[cache->selected];
+    if (slot == unsigned(cache->selected) && !snap.valid && snap.noteGen == generation &&
+        !snap.note.empty())
+      return snap.note;
+  }
   std::string p = rootDir_ + "/slot_" + std::to_string(slot) + "_g" +
                   std::to_string(generation) + ".ann";
-  return readFileBytes(p);
+  return readFileBytes(p, maxAnnotationBytes);
 }
 
 bool Storage3DS::writeSidecar(ruina::U slot, ruina::U generation,
                               ruina::Bytes data) {
+  dropTitleScan();
   std::string p = rootDir_ + "/slot_" + std::to_string(slot) + "_g" +
                   std::to_string(generation) + ".ann";
-  return writeAtomicVerified(p, data);
+  if (data.empty() || data.size() > maxAnnotationBytes || !writeAtomicVerified(p, data))
+    return false;
+  // Only canonical names for this slot, after promoting the verified new file.
+  const auto prefix = "slot_" + std::to_string(slot) + "_g";
+  auto prune = [&](const std::string &name) {
+    if (name.compare(0, prefix.size(), prefix) != 0)
+      return;
+    const auto digits = name.substr(prefix.size());
+    if (digits.empty() || digits[0] < '0' || digits[0] > '9')
+      return;
+    char *end = nullptr;
+    auto gen = std::strtoul(digits.c_str(), &end, 10);
+    if (gen < generation && generation - gen > 1 && digits == std::to_string(gen) + ".ann")
+      std::remove((rootDir_ + "/" + name).c_str());
+  };
+#ifdef _WIN32
+  for (const auto &entry : std::filesystem::directory_iterator(rootDir_))
+    if (entry.is_regular_file())
+      prune(entry.path().filename().string());
+#else
+  if (auto *dir = opendir(rootDir_.c_str())) {
+    while (auto *entry = readdir(dir))
+      prune(entry->d_name);
+    closedir(dir);
+  }
+#endif
+  return true;
 }
 
 bool Storage3DS::savePreferences(const ruina::pres::UserPreferences &prefs) const {
-  return writeAtomicVerified("sdmc:/ruina3ds/prefs.bin", prefs.serialize());
+  return writeAtomicVerified(rootDir_ + "/prefs.bin", prefs.serialize());
 }
 
 bool Storage3DS::loadPreferences(ruina::pres::UserPreferences &outPrefs) const {
-  std::string bytes = readFileBytes("sdmc:/ruina3ds/prefs.bin");
+  std::string bytes = readFileBytes(rootDir_ + "/prefs.bin", 20);
+  if (bytes.empty() && rootDir_ == "sdmc:/ruina3ds/save")
+    bytes = readFileBytes(rootDir_ + "/../prefs.bin", 20);
   return ruina::pres::UserPreferences::deserialize(bytes, outPrefs);
 }
 

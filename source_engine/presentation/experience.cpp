@@ -246,8 +246,7 @@ StereoOffsets StereoController::compute(const UserPreferences &prefs,
     break;
   }
   // Smooth large jumps and ignore noisy readings. Slider zero remains instant.
-  if (!filtered_) filtered_ = std::min(.50f, slider);
-  else if (std::abs(slider - filtered_) > .012f || slider == 1.f)
+  if (std::abs(slider - filtered_) > .012f || slider == 1.f)
     filtered_ += std::clamp(slider - filtered_, -.12f, .12f);
   readingMix_ = std::clamp(readingMix_ + (reading ? .125f : -.125f), 0.f, 1.f);
   const float mul = filtered_ * tierScale * (1.f - .45f * readingMix_);
@@ -301,6 +300,16 @@ TabState TabMemory::restore(U generation, TabCategory cat,
   return res;
 }
 
+void TabMemory::advanceGeneration(U previous, U next) {
+  if (previous == next)
+    return;
+  TabMemory current;
+  for (const auto &entry : states_)
+    if (entry.first.first == previous)
+      current.states_[{next, entry.first.second}] = entry.second;
+  states_.swap(current.states_);
+}
+
 void TabMemory::rollbackAbove(U generation) {
   for (auto it = states_.begin(); it != states_.end();) {
     if (it->first.first > generation)
@@ -335,7 +344,7 @@ void AnnotationStore::moveKeyCursor(int dx, int dy, bool penHeld, U mapId,
     eraseNear(mapId, mapInstanceId, generation, next, 14);
     return;
   }
-  if (penHeld && activeTool_ == PenTool::Circle) {
+  if (penHeld && (activeTool_ == PenTool::Circle || activeTool_ >= PenTool::Doubt)) {
     addStroke(mapId, mapInstanceId, generation, activeTool_, {next}, seenBounds);
     return;
   }
@@ -404,6 +413,11 @@ bool AnnotationStore::addStroke(U mapId, U mapInstanceId, U saveGeneration,
   st.saveGeneration = saveGeneration;
   st.tool = tool;
   st.label = shortLabel.size() > 24 ? shortLabel.substr(0, 24) : shortLabel;
+  if (tool >= PenTool::Doubt) {
+    st.label = stampLabel(tool);
+    clipped.resize(2, clipped.front());
+    clipped[1] = clipped[0];
+  }
   st.points = std::move(clipped);
   if (strokes_.size() >= 1024) {
     strokes_.erase(strokes_.begin());
@@ -522,7 +536,7 @@ void AnnotationStore::advanceGeneration(U previous, U next) {
       stroke.saveGeneration = next;
 }
 
-std::string AnnotationStore::serializeSidecar(U slot, U generation, U activeInstance, U savedAt) const {
+std::string AnnotationStore::serializeSidecar(U slot, U generation, U activeInstance, U savedAt, const TabMemory *tabs) const {
   std::string body;
   std::vector<const AnnotationStroke *> match;
   for (const auto &s : strokes_) {
@@ -544,24 +558,35 @@ std::string AnnotationStore::serializeSidecar(U slot, U generation, U activeInst
   }
   std::string out = "RUINANN";
   out.push_back('\0');
-  writeU16(out, activeInstance ? 2 : 1);
-  writeU16(out, activeInstance ? 36 : 24);
+  writeU16(out, tabs ? 3 : activeInstance ? 2 : 1);
+  writeU16(out, (tabs || activeInstance) ? 36 : 24);
   writeU32(out, slot);
   writeU32(out, generation);
   writeU32(out, static_cast<uint32_t>(match.size()));
-  if (activeInstance) {
+  if (activeInstance || tabs) {
     writeU32(out, activeInstance);
     writeU32(out, savedAt);
     writeU32(out, crc(out));
   }
   out += body;
+  // v3 ends in ordered, fixed-width records. Confirmation state has no wire field.
+  if (tabs) {
+    for (const auto &entry : tabs->states_) {
+      if (entry.first.first != generation)
+        continue;
+      out.push_back(char(entry.first.second));
+      out.push_back(char(entry.second.tabIndex));
+      writeU32(out, entry.second.scrollAnchor);
+      writeU32(out, entry.second.focusId);
+    }
+  }
   writeU32(out, crc(out));
   return out;
 }
 
 U AnnotationStore::savedTime(Bytes prefix, U slot, U generation) {
   if (prefix.size() < 36 || prefix.substr(0, 8) != Bytes("RUINANN\0", 8) ||
-      readU16(prefix, 8) != 2 || readU16(prefix, 10) != 36 ||
+      (readU16(prefix, 8) != 2 && readU16(prefix, 8) != 3) || readU16(prefix, 10) != 36 ||
       word(prefix, 12) != slot || word(prefix, 16) != generation ||
       word(prefix, 32) != crc(prefix.substr(0, 32)))
     return 0;
@@ -569,7 +594,7 @@ U AnnotationStore::savedTime(Bytes prefix, U slot, U generation) {
 }
 
 SidecarStatus AnnotationStore::loadSidecar(Bytes data, U expectedSlot,
-                                           U expectedGeneration, U loadedMap, U loadedInstance) {
+                                           U expectedGeneration, U loadedMap, U loadedInstance, TabMemory *tabs) {
   if (data.empty())
     return SidecarStatus::NotFound;
   if (data.size() < 28 || data.substr(0, 7) != "RUINANN" || data[7] != '\0')
@@ -578,7 +603,7 @@ SidecarStatus AnnotationStore::loadSidecar(Bytes data, U expectedSlot,
   const auto headerSize = readU16(data, 10);
   if (!((version == 1 && headerSize == 24) ||
         (version == 2 && headerSize == 28 && data.size() >= 32) ||
-        (version == 2 && headerSize == 36 && data.size() >= 40 &&
+        ((version == 2 || version == 3) && headerSize == 36 && data.size() >= 40 &&
          word(data, 32) == crc(data.substr(0, 32)))))
     return SidecarStatus::Corrupt;
   if (word(data, data.size() - 4) != crc(data.substr(0, data.size() - 4)))
@@ -592,7 +617,7 @@ SidecarStatus AnnotationStore::loadSidecar(Bytes data, U expectedSlot,
     return SidecarStatus::Corrupt;
 
   std::vector<AnnotationStroke> parsed;
-  const U savedInstance = version == 2 ? word(data, 24) : 0;
+  const U savedInstance = version >= 2 ? word(data, 24) : 0;
   size_t off = headerSize;
   size_t end = data.size() - 4;
   for (U i = 0; i < count; ++i) {
@@ -605,7 +630,7 @@ SidecarStatus AnnotationStore::loadSidecar(Bytes data, U expectedSlot,
     uint8_t lblLen = uint8_t(data[off + 9]);
     uint16_t ptCount = readU16(data, off + 10);
     off += 12;
-    if (tool > 2 || lblLen > 24 || ptCount == 0 || ptCount > 1024)
+    if (tool > (version >= 3 ? 7 : 2) || lblLen > 24 || ptCount == 0 || ptCount > 1024)
       return SidecarStatus::Corrupt;
     if (off + lblLen + size_t(ptCount) * 4 > end)
       return SidecarStatus::Corrupt;
@@ -621,16 +646,34 @@ SidecarStatus AnnotationStore::loadSidecar(Bytes data, U expectedSlot,
       st.points.push_back({wx, wy});
     }
     // A process-local instance number can recur after loading another slot.
-    // Only v2 explicitly identifies the instance active at save time.
-    if (loadedInstance) {
+    // Legacy tags are session-local. v3 fixed maps have stable tags.
+    if (loadedInstance && (version < 3 || VM::randomFloor(st.mapId))) {
       if (!savedInstance || st.mapId != loadedMap || st.mapInstanceId != savedInstance)
         continue;
       st.mapInstanceId = loadedInstance;
     }
     parsed.push_back(std::move(st));
   }
+  TabMemory restored;
+  if (version == 3) {
+    int previous = -1;
+    while (off < end) {
+      if (end - off < 10)
+        return SidecarStatus::Corrupt;
+      const int category = uint8_t(data[off]), tab = uint8_t(data[off + 1]);
+      const U anchor = word(data, off + 2), id = word(data, off + 6);
+      if (category <= previous || category > int(TabCategory::Settings) ||
+          tab > 15 || anchor > 65535 || id > 65535)
+        return SidecarStatus::Corrupt;
+      restored.save(gen, TabCategory(category), tab, int(anchor), int(id));
+      previous = category;
+      off += 10;
+    }
+  }
   if (off != end)
     return SidecarStatus::Corrupt;
+  if (tabs)
+    *tabs = std::move(restored);
 
   erased_.clear();
   // Replace strokes belonging to this generation cleanly.

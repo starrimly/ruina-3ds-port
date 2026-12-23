@@ -1,6 +1,20 @@
 #include "vm.hpp"
 #include "event_media.hpp"
+#include "battle_items.hpp"
 namespace ruina {
+bool VM::partyHasItem(int item) const {
+  if (item <= 0)
+    return false;
+  if (w.items.at(item))
+    return true;
+  for (int id : w.party) {
+    const auto &v = w.actors.at(id).values;
+    if (std::find(v.begin() + 10, v.begin() + 15, item) != v.begin() + 15)
+      return true;
+  }
+  return false;
+}
+
 namespace {
 int inputKey(const Input &in) {
   if (in.key)
@@ -131,10 +145,21 @@ void VM::tick(Input in) {
   // polling keys (such as Shift) should also reach the parallel pages.
   liveKeyState = in.key;
   updateVisualTimers();
-  if (!w.route.empty()) {
+  if (show.hero.left) --show.hero.left;
+  if (!show.hero.left && !w.route.empty()) {
     int step = w.route.front();
     w.route.pop_front();
-    routeStep(step & 255, step >> 8);
+    int op = step & 255;
+    const int x = w.x, y = w.y;
+    routeStep(op, step >> 8);
+    if (op == 23) show.hero.left = 20;
+    else if (op <= 11) {
+      show.hero.left = 128 >> std::clamp(w.speed,1,6);
+      if (x != int(w.x) || y != int(w.y)) {
+        show.walk.begin(int(w.x)-x,int(w.y)-y,false);
+        show.walk.left = show.walk.duration = show.hero.left;
+      }
+    }
   }
   for (auto &t : w.timers)
     if (t.running && t.frames > 0 && wait != Wait::Title &&
@@ -327,6 +352,8 @@ int VM::transition(int slot) const {
 }
 
 void VM::reveal(int slot) {
+  if (screenFaded)
+    return;
   const int out = transition(slot - 1), in = transition(slot);
   show.fadeType = in;
   show.fadeLeft = show.fadeDuration = in < 19 ? 24 : out < 19 ? 12 : 0;
@@ -385,10 +412,13 @@ void VM::moveEvents() {
           else if (m.dir == (dx[op] > 0 ? 3 : 1)) m.dir = 4 - m.dir;
           else if (m.dir == (dy[op] > 0 ? 0 : 2)) m.dir = 2 - m.dir;
         }
+        auto bounds = boot.get(30000 + w.map);
+        if (U(x + dx[op]) >= word(bounds) || U(y + dy[op]) >= word(bounds,4)) continue;
         m.dx = dx[op]; m.dy = dy[op];
         w.eventPos[{w.map,id}] = {x+m.dx, y+m.dy};
         m.left = m.duration = 128 >> m.speed;
       } else if (op >= 12 && op <= 15) m.dir = op - 12;
+      else if (op == 23) { m.dx = m.dy = 0; m.left = m.duration = 20; }
       else if (op == 26 || op == 27) m.locked = op == 26;
       else if (op == 28 || op == 29) m.speed = std::clamp(m.speed + (op == 28 ? 1 : -1), 1, 6);
       else if (op == 32 || op == 33) w.sw(step >> 8) = op == 32;
@@ -505,7 +535,7 @@ void VM::syncParallelSlots() {
       if (a(9) &&
           std::find(w.party.begin(), w.party.end(), a(9)) == w.party.end())
         continue;
-      if (a(10) && !w.items.at(a(10)))
+      if (a(10) && !partyHasItem(a(10)))
         continue;
       if (a(12) >= 0 && w.timers[0].frames > a(12) * 60)
         continue;
@@ -639,6 +669,14 @@ void VM::tickParallelSlots() {
         currentEvent = s.isCommon ? 0 : s.key;
         liveKeyState = credits ? heldKey : s.bufferedKey;
         execute(cmd);
+        if (wait == Wait::Title) {
+          execStack = &stack;
+          execWaitFrames = nullptr;
+          execIsParallel = execYielded = false;
+          currentEvent = prevEv;
+          parallelSlots.clear();
+          return;
+        }
         if (!credits && cmd.op == 11610 && liveKeyState &&
             w.var(cmd.arg(0)) == liveKeyState) {
           s.bufferedKey = 0;
@@ -721,17 +759,7 @@ bool VM::test(const Command &c) {
     // An equipped relic still belongs to the active party. The spring equips
     // the shard immediately, before the crystal and final battle check it.
     const int item = a(1);
-    bool held = w.items.at(item) > 0;
-    if (!held && item > 0) {
-      for (int id : w.party) {
-        const auto &v = w.actors.at(id).values;
-        if (std::find(v.begin() + 10, v.begin() + 15, item) != v.begin() + 15) {
-          held = true;
-          break;
-        }
-      }
-    }
-    return held == (a(2) == 0);
+    return partyHasItem(item) == (a(2) == 0);
   }
   case 6:
     check(a(1) == 10001, "facing target");
@@ -785,7 +813,7 @@ void VM::variables(const Command &c) {
     break;
   case 4: {
     check(a(6) == 0 || a(6) == 1, "item count mode");
-    rhs = w.items.at(a(5));
+    rhs = a(6) ? 0 : w.items.at(a(5));
     if (a(6))
       for (int id : w.party)
         for (int j = 10; j < 15; j++)
@@ -823,10 +851,10 @@ void VM::variables(const Command &c) {
       break;
     }
     case 4:
-      rhs = px * 16 + 8;
+      rhs = int(px) * 16 + 8 - cameraOrigin(true).first;
       break;
     case 5:
-      rhs = py * 16 + 16;
+      rhs = int(py) * 16 + 16 - cameraOrigin(true).second;
       break;
     default:
       throw std::runtime_error("character property");
@@ -926,6 +954,21 @@ void VM::variables(const Command &c) {
       throw std::runtime_error("bad arithmetic");
     }
     w.var(id) = int(std::clamp<int64_t>(value, -999999, 999999));
+  }
+}
+
+bool VM::partyAllDead() const {
+  return !w.party.empty() && std::all_of(w.party.begin(), w.party.end(), [&](int id) {
+    const auto &actor = w.actors.at(id);
+    return actor.values[2] <= 0 || actor.states.count(1);
+  });
+}
+
+void VM::checkMapDefeat() {
+  if (!fight.active && partyAllDead()) {
+    stack.clear();
+    show.gameOver = true;
+    pause(Wait::Title);
   }
 }
 
@@ -1170,12 +1213,32 @@ void VM::execute(const Command &c) {
         continue;
       int slot = a(2) ? a(3) : int(word(boot.get(50000 + item))) - 1;
       check(slot >= 0 && slot < 5, "equipment slot");
+      if (item && slot == 0 && dualWield(id) && hero.values[10] &&
+          !hero.values[11] && !twoHanded(hero.values[10]) && !twoHanded(item))
+        slot = 1;
+      const int displaced = displacedHand(id, slot, item);
+      if (displaced >= 0) {
+        auto &other = hero.values[10 + displaced];
+        auto &count = w.items.at(other);
+        count = std::min(99, count + 1);
+        other = 0;
+      }
       auto &old = hero.values[10 + slot];
       if (old)
         w.items.at(old) = std::min(99, w.items.at(old) + 1);
       if (item && w.items.at(item))
         --w.items.at(item);
       old = item;
+    }
+    if (c.op == 10480 && !a(2) && a(3) == 1) {
+      // Map 38 and CE 102 reset an actor with adjacent death/revival commands.
+      if (f.pc < code.size()) {
+        const auto &next = code[f.pc];
+        if (next.op == 10480 && next.depth == c.depth && next.arg(0) == a(0) &&
+            next.arg(1) == a(1) && next.arg(2) && next.arg(3) == 1)
+          return;
+      }
+      checkMapDefeat();
     }
     return;
   }
@@ -1542,6 +1605,8 @@ void VM::execute(const Command &c) {
       } else
         hp = int(std::min<int64_t>(now, hero.values[4]));
     }
+    if (c.op == 10460 && a(2) && a(5))
+      checkMapDefeat();
     break;
   }
   case 10500: {
@@ -1560,7 +1625,7 @@ void VM::execute(const Command &c) {
       int result = a(2) - attr(7) * a(3) / 400 - attr(8) * a(4) / 800;
       result = std::max(0, result);
       if (a(5) > 0) {
-        int spread = a(5) * result / 10;
+        int spread = a(5) * result / 20;
         result = std::max(0, result + w.random(-spread, spread));
       }
       if (a(6))
@@ -1571,6 +1636,7 @@ void VM::execute(const Command &c) {
         hero.states.insert(1);
       }
     }
+    checkMapDefeat();
     break;
   }
   case 10630:
@@ -1651,9 +1717,9 @@ void VM::execute(const Command &c) {
     if (ev < 10000) {
       auto &m = show.actors[ev];
       for (auto &v : visibleEvents())
-        if (int(v.id) == ev && v.pageId != m.page) {
+        if (int(v.id) == ev && v.visualRow != m.visualRow) {
           m = {};
-          m.page = v.pageId;
+          m.visualRow = v.visualRow;
         }
       m.steps.clear();
     }
@@ -1737,9 +1803,25 @@ void VM::execute(const Command &c) {
   case 11960:
     w.canMenu = a(0) != 0;
     break;
-  case 11750:
-    w.tiles[{a(0), a(1)}] = a(2);
+  case 11750: {
+    // Substitute the tiles currently on screen. The table is keyed by the
+    // original chip, so the inverse command must update its aliases too.
+    const int layer = a(0), from = a(1), to = a(2);
+    if (from == to)
+      break;
+    w.tiles.emplace(std::make_pair(layer, from), to);
+    for (auto it = w.tiles.begin(); it != w.tiles.end();) {
+      if (it->first.first == layer && it->second == from) {
+        if (it->first.second == to) {
+          it = w.tiles.erase(it);
+          continue;
+        }
+        it->second = to;
+      }
+      ++it;
+    }
     break;
+  }
   case 11720:
   case 11070:
     w.settings[c.op] = effect(c);
@@ -1766,14 +1848,18 @@ void VM::transfer(U map, U x, U y) {
   show.camera = {};
   show.actors.clear();
   show.hero = {};
+  show.walk = {};
+  w.route.clear();
   if (!screenFaded) reveal(1);
   erased.clear();
   currentEvent = 0;
   w.tiles.clear();
+  w.settings.erase(11720);
+  w.eventPos.clear();
   w.map = map;
   w.x = x;
   w.y = y;
-  ++mapInstanceId;
+  bindMapInstance();
   parallelSlots.erase(
       std::remove_if(parallelSlots.begin(), parallelSlots.end(),
                      [](const ParallelSlot &slot) { return !slot.isCommon; }),
@@ -1789,10 +1875,12 @@ void VM::enterMapClean(U map, U x, U y) {
   erased.clear();
   currentEvent = 0;
   w.tiles.clear();
+  w.settings.erase(11720);
+  w.eventPos.clear();
   w.map = map;
   w.x = x;
   w.y = y;
-  ++mapInstanceId;
+  bindMapInstance();
   parallelSlots.erase(
       std::remove_if(parallelSlots.begin(), parallelSlots.end(),
                      [](const ParallelSlot &slot) { return !slot.isCommon; }),
@@ -1833,12 +1921,13 @@ void VM::setLevel(int id, int level) {
   auto table = boot.get(75000 + id);
   int top = int(word(table, 12)), learned = int(word(table, 16));
   level = std::clamp(level, 1, top);
+  const int previous = hero.values[0];
   hero.values[0] = level;
   hero.values[1] = int(std::min<int64_t>(cumulative(table, level), 9999999));
   refreshStats(id);
   size_t base = 20 + 4 * 6 * top;
   for (int i = 0; i < learned; i++)
-    if (int(word(table, base + 8 * i)) <= level)
+    if (int learnedAt = int(word(table, base + 8 * i)); previous < learnedAt && learnedAt <= level)
       hero.skills.insert(int(word(table, base + 8 * i + 4)));
 }
 
@@ -1867,7 +1956,7 @@ void VM::gainExp(int id, int64_t delta) {
   while (level < top && cumulative(table, level + 1) <= exp)
     ++level;
   int old = hero.values[0];
-  if (level != old)
+  if (delta > 0 && level > old)
     setLevel(id, level);
   hero.values[1] = int(exp);
 }
@@ -1896,8 +1985,12 @@ bool VM::routeStep(int op, int param) {
     static constexpr int diagA[] = {3, 0, 0, 3};
     static constexpr int diagB[] = {2, 2, 1, 1};
     int a = diagA[op - 4], b = diagB[op - 4];
-    bool ok = tryMove(a);
-    return tryMove(b) || ok;
+    const auto x = w.x, y = w.y;
+    if (tryMove(a) && tryMove(b)) return true;
+    w.x = x; w.y = y;
+    if (tryMove(b) && tryMove(a)) return true;
+    w.x = x; w.y = y;
+    return false;
   }
   if (op == 8 || op == 9 || op == 10) {
     return tryMove(w.random(0, 3));

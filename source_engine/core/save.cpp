@@ -2,6 +2,55 @@
 #include <memory>
 namespace ruina {
 namespace {
+// R31 and earlier persisted Change Parallax across transfers. The save has
+// no source map, so only remove known misplaced overrides from JA 1.21.
+// Use the destination of any preceding transfer, not the event's home map.
+bool misplacedPanorama(U map, Bytes name) {
+  if (name == "廃都タイトル2") return map != 2;
+  if (name == "背景・ホルムの町2") return map != 3;
+  if (name == "背景・港2") return map != 12;
+  if (name == "背景・世界地図" || name == "背景・世界地図2") return map != 20;
+  if (name == "背景・大廃墟") return map != 29;
+  if (name == "背景・巨人の塔1" || name == "背景・巨人の塔1-2") return map != 34;
+  if (name == "メッセウインドウ黒") return map != 39 && map != 40;
+  if (name == "EDA08") return map != 40;
+  if (name == "背景・潜入01" || name == "背景・潜入02" || name == "背景・潜入03")
+    return map != 45;
+  if (name == "背景・ランダム4溶岩" || name == "背景・ランダム5空洞")
+    return map < 57 || map > 59;
+  return false;
+}
+
+void repairMapEffects(World &w) {
+  // Retain the saved scene, but never replay positions from previous visits.
+  for (auto it = w.eventPos.begin(); it != w.eventPos.end();) {
+    if (it->first.first != w.map)
+      it = w.eventPos.erase(it);
+    else
+      ++it;
+  }
+  auto panorama = w.settings.find(11720);
+  if (panorama != w.settings.end() && misplacedPanorama(w.map, panorama->second.text))
+    w.settings.erase(panorama);
+
+  // An old completed preview left both forward and reverse substitutions.
+  // The reverse entry on its own is valid. Never change discovered chips (143).
+  auto reverse = w.tiles.find({0, 141});
+  if (reverse == w.tiles.end())
+    return;
+  auto clearPreview = [&](int chip) {
+    auto it = w.tiles.find({0, chip});
+    if (it != w.tiles.end() && it->second == 141)
+      w.tiles.erase(it);
+  };
+  if (w.map == 23 && reverse->second == 102) clearPreview(102);
+  if (w.map == 30 && reverse->second == 97) clearPreview(97);
+  if (w.map == 47 && reverse->second == 101) {
+    clearPreview(104);
+    clearPreview(101);
+  }
+}
+
 struct Writer {
   std::string out;
   void number(U n) {
@@ -53,7 +102,7 @@ U header(Bytes data, U slot, Bytes identity) {
   check(slot < 6 && data.size() >= 60 && data.size() <= 1024 * 1024 &&
             data.substr(0, 4) == "RUIN",
         "save size");
-  check((word(data, 4) >= 1 && word(data, 4) <= 3) && word(data, 8) == data.size() &&
+  check((word(data, 4) >= 1 && word(data, 4) <= 5) && word(data, 8) == data.size() &&
             word(data, 12) == slot && word(data, 16),
         "save header");
   check(data.substr(24, 32) == identity &&
@@ -64,37 +113,32 @@ U header(Bytes data, U slot, Bytes identity) {
 // Old saves persisted the literal name, but not whether it came from the
 // player. Only consider actors actually targeted by the name input command.
 // A name also used by the database or an event remains localizable.
-std::set<int> legacyRenames(const Archive &boot, const Archive &pages, const World &w) {
-  std::set<int> candidates, renamed;
-  for (const auto &[id, name] : w.names)
-    if (!name.empty() && name.size() <= 48 && name != boot.get(20000 + id))
-      candidates.insert(id);
-  if (candidates.empty())
-    return {};
-  constexpr U assignName = 10610, inputName = 10740;
-  Writer assign, input;
-  assign.number(assignName);
-  input.number(inputName);
-  pages.each([&](U, Bytes page) {
-    // Skip the many event pages with no name operations. Only an actual
-    // parsed command can affect the result, never matching bytes in a line.
-    if (candidates.empty() || (page.find(assign.out) == Bytes::npos &&
-                               page.find(input.out) == Bytes::npos))
-      return;
-    for (auto &command : parse(page)) {
-      if (command.op != assignName && command.op != inputName)
-        continue;
-      int id = command.arg(0);
-      if (!candidates.count(id))
-        continue;
-      if (command.op == inputName) {
-        renamed.insert(id);
-      } else if (command.text == w.names.at(id)) {
-        candidates.erase(id);
-        renamed.erase(id);
-      }
+std::set<int> legacyRenames(const VM &vm, const Archive &boot, const Archive &pages, const World &w) {
+  std::set<int> renamed;
+  for (const auto &[id, name] : w.names) {
+    if (name.empty() || name.size() > 48 || name == boot.get(20000 + id))
+      continue;
+    if (!vm.legacyNames) {
+      auto index = std::make_shared<VM::LegacyNames>();
+      constexpr U assignName = 10610, inputName = 10740;
+      Writer assign, input;
+      assign.number(assignName);
+      input.number(inputName);
+      pages.each([&](U, Bytes page) {
+        if (page.find(assign.out) == Bytes::npos && page.find(input.out) == Bytes::npos)
+          return;
+        for (const auto &command : parse(page)) {
+          if (command.op == inputName)
+            index->input.insert(command.arg(0));
+          else if (command.op == assignName)
+            index->assigned.emplace(command.arg(0), command.text);
+        }
+      });
+      vm.legacyNames = std::move(index);
     }
-  });
+    if (vm.legacyNames->input.count(id) && !vm.legacyNames->assigned.count({id, name}))
+      renamed.insert(id);
+  }
   return renamed;
 }
 
@@ -235,7 +279,9 @@ std::string Save::serialize(const VM &vm, U slot, U gen, U seconds) {
   // Keep the original v1 bytes for ordinary saves. Version 2 appends only
   // the player-assigned IDs, in canonical set order, inside the same CRC.
   const bool renamed = !vm.playerRenamedActors.empty();
-  if (renamed || scripted) {
+  const bool tinted = vm.screenToneR != 100 || vm.screenToneG != 100 ||
+                      vm.screenToneB != 100 || vm.screenToneS != 100 || vm.screenToneRem;
+  if (renamed || scripted || tinted) {
     for (int id : vm.playerRenamedActors)
       checkPlayerName(w, id);
     list(vm.playerRenamedActors);
@@ -250,9 +296,15 @@ std::string Save::serialize(const VM &vm, U slot, U gen, U seconds) {
       n(frame.pc);
     }
   }
+  if (tinted) {
+    for (int channel : {vm.screenToneR,vm.screenToneG,vm.screenToneB,vm.screenToneS,
+                        vm.screenToneStartR,vm.screenToneStartG,vm.screenToneStartB,vm.screenToneStartS,
+                        vm.screenToneTargetR,vm.screenToneTargetG,vm.screenToneTargetB,vm.screenToneTargetS,
+                        vm.screenToneTotal,vm.screenToneRem}) n(channel);
+  }
   Writer file;
   file.out = "RUIN";
-  file.number(scripted ? 3 : renamed ? 2 : 1);
+  file.number(tinted ? (scripted ? 5 : 4) : scripted ? 3 : renamed ? 2 : 1);
   file.number(60 + payload.out.size());
   file.number(slot);
   file.number(gen);
@@ -262,8 +314,7 @@ std::string Save::serialize(const VM &vm, U slot, U gen, U seconds) {
   file.number(crc(file.out));
   return file.out;
 }
-SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
-  U gen = header(data, slot, source.identity);
+SavePreview Save::decodeChecked(const VM &source, Bytes data, U gen, VM *target) {
   Reader r{data.substr(56, data.size() - 60)};
   auto tmp = std::make_unique<World>();
   World &w = *tmp;
@@ -336,7 +387,8 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
       x = r.integer();
       check(x >= -999 && x <= 999, "actor bonus");
     }
-    check(a.values[0] >= 1 && a.values[0] <= 99 && a.values[2] >= 0 &&
+    check(a.values[0] >= 1 && a.values[0] <= int(word(source.boot.get(75000 + id), 12)) &&
+              a.values[4] > 0 && a.values[2] >= 0 &&
               a.values[3] >= 0,
           "actor range");
     for (int k = 10; k < 15; k++)
@@ -346,6 +398,10 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
       }
     set(a.skills);
     set(a.states);
+    for (int skill : a.skills)
+      source.boot.get(120000 + skill);
+    for (int state : a.states)
+      source.boot.get(130000 + state);
   }
   for (auto names : {&w.names, &w.titles}) {
     for (U i = r.bounded(9999); i; i--) {
@@ -367,10 +423,11 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
           "duplicate tile");
   }
   std::set<int> renamed;
-  const bool scripted = word(data, 4) == 3;
-  if (word(data, 4) == 2 || scripted) {
+  const bool tinted = word(data,4) >= 4;
+  const bool scripted = word(data, 4) == 3 || word(data,4) == 5;
+  if (word(data, 4) == 2 || scripted || tinted) {
     U count = r.bounded(U(w.actors.size()));
-    check(scripted || (count && r.b.size() == count * 4), "saved name count");
+    check(tinted || scripted || (count && r.b.size() == count * 4), "saved name count");
     for (; count; --count) {
       int id = r.bounded(9999);
       checkPlayerName(w, id);
@@ -389,13 +446,20 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
       stack.push_back({r.number(), r.number()});
     checkSaveStack(source.boot, source.pages, w.map, event, stack);
   }
+  int tone[14]{};
+  if (tinted) {
+    for (int i=0;i<12;++i) tone[i] = r.bounded(200);
+    tone[12] = r.bounded(6000000);
+    tone[13] = r.bounded(tone[12]);
+  }
   check(r.b.empty(), "trailing save data");
-  SavePreview preview{gen, word(data, 20), w.map, U(w.gold)};
+  SavePreview preview{gen, word(data, 20), w.map, U(w.gold), w.party.empty() ? 0 : w.party.front()};
+  if (word(data, 4) == 1)
+    renamed = legacyRenames(source, source.boot, source.pages, w);
   if (!target)
     return preview;
+  repairMapEffects(w);
   VM &vm = *target;
-  if (word(data, 4) == 1)
-    renamed = legacyRenames(vm.boot, vm.pages, w);
   // Finish all validation before changing the live game, including its
   // transient visual and input state.
   vm.playerRenamedActors = std::move(renamed);
@@ -417,6 +481,13 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
   vm.screenToneStartR = vm.screenToneStartG = vm.screenToneStartB = vm.screenToneStartS = 100;
   vm.screenToneTargetR = vm.screenToneTargetG = vm.screenToneTargetB = vm.screenToneTargetS = 100;
   vm.screenToneTotal = vm.screenToneRem = 0;
+  if (tinted) {
+    int i = 0;
+    for (auto channel : {&vm.screenToneR,&vm.screenToneG,&vm.screenToneB,&vm.screenToneS,
+                         &vm.screenToneStartR,&vm.screenToneStartG,&vm.screenToneStartB,&vm.screenToneStartS,
+                         &vm.screenToneTargetR,&vm.screenToneTargetG,&vm.screenToneTargetB,&vm.screenToneTargetS,
+                         &vm.screenToneTotal,&vm.screenToneRem}) *channel = tone[i++];
+  }
   vm.screenFaded = faded;
   vm.flashR = vm.flashG = vm.flashB = vm.flashAlpha = 0;
   vm.flashTotal = vm.flashRem = 0;
@@ -427,35 +498,44 @@ SavePreview Save::decode(const VM &source, Bytes data, U slot, VM *target) {
   vm.stack = std::move(stack);
   vm.parallelSlots.clear();
   vm.overlayPaused = false;
-  ++vm.mapInstanceId;
+  vm.bindMapInstance();
   vm.currentEvent = event;
   vm.pause(scripted ? Wait::Run : Wait::End);
   return preview;
 }
 U Save::restore(VM &vm, Bytes data, U slot) {
-  return decode(vm, data, slot, &vm).generation;
+  return decodeChecked(vm, data, header(data, slot, vm.identity), &vm).generation;
 }
 SavePreview Save::inspect(const VM &vm, Bytes data, U slot, U side) {
-  const auto preview = decode(vm, data, slot, nullptr);
+  const auto preview = decodeChecked(vm, data, header(data, slot, vm.identity), nullptr);
   check((preview.generation & 1) == side, "generation");
   return preview;
 }
-U Save::write(SlotFiles &io, const VM &vm, U slot, U seconds) {
+U Save::write(SlotFiles &io, const VM &vm, U slot, U seconds, bool confirmRebuild) {
   check(slot < 6, "slot");
-  U newest = 0;
+  U newest = 0, damaged = 0;
   for (U i = 0; i < 2; i++) {
     auto b = io.read(slot, i);
     if (!b.empty()) {
       // Even a file with a matching CRC may have a bad event stack. Never
       // overwrite the sole resumable generation on the strength of its header.
-      newest = std::max(inspect(vm, b, slot, i).generation, newest);
+      try {
+        newest = std::max(inspect(vm, b, slot, i).generation, newest);
+      } catch (const std::runtime_error &) {
+        damaged |= 1u << i;
+      }
     }
   }
+  check(newest || !damaged || confirmRebuild, "confirm damaged slot rebuild");
+  check(newest + 1 != 0, "generation exhausted");
   U gen = newest + 1;
   auto data = serialize(vm, slot, gen, seconds);
   inspect(vm, data, slot, gen & 1);
   check(io.replace(slot, gen & 1, data) && io.read(slot, gen & 1) == data,
         "write verification");
+  // Generation one always occupies side one. Retire stale data only after readback.
+  if (!newest && (damaged & 1))
+    io.clearDamaged(slot, 0);
   return gen;
 }
 U Save::load(SlotFiles &io, VM &vm, U slot, bool recover, U *playSeconds) {
@@ -481,7 +561,7 @@ U Save::load(SlotFiles &io, VM &vm, U slot, bool recover, U *playSeconds) {
   check(newest, "no generation");
   U gen;
   try {
-    gen = restore(vm, best, slot);
+    gen = decodeChecked(vm, best, newest, &vm).generation;
   } catch (const std::runtime_error &) {
     // A valid header and CRC cannot guarantee a valid world. Explicit
     // recovery may still use the other, older generation.
@@ -491,7 +571,7 @@ U Save::load(SlotFiles &io, VM &vm, U slot, bool recover, U *playSeconds) {
     best = io.read(slot, side);
     U previous = header(best, slot, vm.identity);
     check(previous < newest && (previous & 1) == side, "generation");
-    gen = restore(vm, best, slot);
+    gen = decodeChecked(vm, best, previous, &vm).generation;
   }
   if (playSeconds)
     *playSeconds = word(best, 20);

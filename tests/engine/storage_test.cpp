@@ -36,6 +36,62 @@ int main() {
   fs::rename(damaged, damaged.string() + ".bak");
   if (storage.read(1, 0).empty())
     return 8;
+  const auto annotation = root / "slot_0_g5.ann";
+  if (!storage.readSidecar(0, 5).empty() || !storage.writeSidecar(0, 5, "memo") ||
+      storage.readSidecar(0, 5) != "memo")
+    return 9;
+  fs::resize_file(annotation, 9 * 1024 * 1024);
+  auto invalid = storage.readSidecar(0, 5);
+  if (invalid.empty() || invalid.size() >= 28 || storage.read(0, 5) != "third")
+    return 10;
+  for (unsigned gen = 6; gen <= 20; ++gen)
+    if (!storage.writeSidecar(0, gen, "memo"))
+      return 11;
+  int files = 0;
+  for (const auto &entry : fs::directory_iterator(root))
+    files += entry.path().extension() == ".ann";
+  if (files != 2 || storage.readSidecar(0, 19) != "memo" || storage.readSidecar(0, 20) != "memo")
+    return 12;
+  ruina::pres::UserPreferences prefs;
+  if (!storage.savePreferences(prefs) || !fs::exists(root / "prefs.bin") ||
+      !storage.loadPreferences(prefs))
+    return 13;
+  // Undo the intentionally unreplaceable backup directory from case 4.
+  fs::remove(fs::path(backup) / "block");
+  fs::remove(backup);
+  storage.beginTitleScan();
+  if (!storage.read(0, 0).empty() || storage.read(0, 1) != "third") return 14;
+  storage.keepContinueSlot(0);
+  if (!storage.replace(0, 7, "latest") || storage.read(0, 1) != "latest") return 15;
+  storage.beginTitleScan();
+  storage.read(0, 0);
+  storage.read(0, 1);
+  storage.keepContinueSlot(0);
+  storage.dropTitleScan(); // suspend or departure from title
+  std::ofstream(file) << "external";
+  if (storage.read(0, 1) != "external") return 16;
+  storage.beginTitleScan();
+  storage.read(0, 1);
+  storage.keepContinueSlot(0); // incomplete pair
+  std::ofstream(file) << "fresh";
+  if (storage.read(0, 1) != "fresh") return 17;
+  storage.beginTitleScan();
+  storage.read(0, 0);
+  storage.read(0, 1);
+  storage.keepContinueSlot(0);
+  if (!storage.read(0, 0).empty() || storage.read(0, 1) != "fresh") return 18;
+  std::ofstream(file) << "uncached";
+  if (storage.read(0, 1) != "uncached") return 19;
+  if (!storage.writeSidecar(0, 1, "old note")) return 20;
+  storage.beginTitleScan();
+  storage.read(0,0);
+  storage.read(0,1);
+  storage.modifiedTime(0,1);
+  storage.keepContinueSlot(0);
+  storage.read(0,0);
+  storage.read(0,1);
+  if (storage.readSidecar(0,1) != "old note") return 21;
+  if (!storage.writeSidecar(0, 1, "new note") || storage.readSidecar(0,1) != "new note") return 22;
   fs::remove_all(root);
   return 0;
 }

@@ -50,12 +50,21 @@ struct ViewportTransform {
   static constexpr int kBottomHeight = 240;
 
   static constexpr Rect kHeaderRect{8, 8, 304, 24};
-  static constexpr Rect kPartyQueueRect{12, 32, 296, 87};
-  static constexpr Rect kGuide{12, 119, 206, 25};
-  static constexpr Rect kInfoBarRect{12, 119, 296, 24};
+  static constexpr Rect kPartyQueueRect{12, 32, 296, 84};
+  static constexpr Rect kGuide{12, 116, 206, 28};
+  static constexpr Rect kInfoBarRect{12, 116, 296, 28};
   static constexpr Rect kLastBattle{8, 207, 142, 29};
-  static constexpr Rect kFooterRect{8, 210, 304, 22};
+  static constexpr Rect kFooterRect{154, 207, 158, 29};
+  static constexpr Rect kFullFooter{8, 207, 304, 29};
+  static constexpr Rect kViewParty{218, 116, 90, 28};
   static constexpr Rect kFullMapRect{0, 0, 320, 240};
+  static constexpr Rect stampRect(int i) { return {8 + 38 * i, 6, 34, 28}; }
+  static int stampAt(int x, int y) {
+    for (int i = 0; i < 5; ++i)
+      if (stampRect(i).contains(x, y))
+        return i;
+    return -1;
+  }
   static constexpr Rect kDoneButtonRect{248, 206, 64, 28};
   static constexpr Rect kAnnToolLineRect{8, 206, 44, 28};
   static constexpr Rect kAnnToolCircleRect{56, 206, 44, 28};
@@ -65,6 +74,7 @@ struct ViewportTransform {
 
   // Top row: items, skills, equipment. Bottom row: map, history, archive.
   static constexpr Rect handbookEntryRect(int index) {
+    if (index >= 6) return {12 + (index-6)*100,211,96,28};
     int column = index == 4 ? 2 : index == 5 ? 1 : index % 3;
     return {12 + column * 100, 144 + (index / 3) * 33, 96, 32};
   }
@@ -74,10 +84,11 @@ struct ViewportTransform {
 
   static constexpr Rect kAdvance{12, 34, 296, 112};
   static constexpr Rect kNext{146, 148, 162, 56};
+  static constexpr Rect kChoiceHistory{236, 210, 76, 28};
   static constexpr Rect kHistory{12, 148, 133, 56};
   static constexpr Rect kCharset{10, 206, 108, 28};
-  static Rect nameCell(int i) { return {15 + (i % 10) * 29, 65 + (i / 10) * 28, 29, 28}; }
-  static constexpr Rect kLanguageRect{266, 5, 48, 27};
+  static Rect nameCell(int i) { return {15 + (i % 10) * 29, 71 + (i / 10) * 27, 29, 27}; }
+  static constexpr Rect kLanguageRect{266, 4, 48, 28};
   static constexpr Rect kBattleBack{240, 3, 72, 28};
   static constexpr Rect kSaveCancel{8, 202, 82, 30};
   static constexpr Rect kSaveAccept{174, 202, 138, 30};
@@ -87,11 +98,19 @@ struct ViewportTransform {
   }
   static constexpr Rect kMenuSwitch{12, 32, 170, 20};
   static constexpr Rect kMenuBack{184, 32, 64, 20};
-  static constexpr Rect kShopAccept{12, 195, 146, 36};
-  static constexpr Rect kShopCancel{162, 195, 146, 36};
+  static constexpr Rect kShopMinus{12,195,35,36}, kShopPlus{48,195,35,36};
+  static constexpr Rect kShopAccept{84,195,130,36};
+  static constexpr Rect kShopCancel{215,195,93,36};
   static constexpr int kMenuRows = 5;
-  static constexpr int kBattleRows = 4;
-  static int listStart(int focus, int count, int rows) {
+  static constexpr int kBattleRows = 3;
+  static constexpr int reportTop(int height) { return 228 - 3 * height; }
+  static constexpr int nameTop = 33, spellingTop = 55;
+  static constexpr auto portCredit = "Nintendo 3DS  二画面移植 / 双屏移植";
+  static constexpr auto featureCredit = "対訳 / 对照    地図メモ / 地图批注";
+  static constexpr int dialoguePadding = 29;
+  static int listStart(int focus, int count, int rows, int anchor = -1) {
+    if (anchor >= 0 && anchor <= focus && focus - anchor < rows)
+      return std::min(anchor, std::max(0, count - rows));
     int start = focus - rows / 2;
     if (start + rows > count)
       start = count - rows;
@@ -113,23 +132,26 @@ struct ViewportTransform {
   }
   static Rect battleCommandRect(int i) {
     if (i == 4)
-      return {88, 149, 144, 32};
-    return {12 + (i % 2) * 150, 77 + (i / 2) * 36, 146, 32};
+      return {88, 140, 144, 30};
+    return {12 + (i % 2) * 150, 74 + (i / 2) * 33, 146, 30};
   }
-  static Rect battleAllyRect(int i) { return battleListRect(i); }
+  static Rect battleAllyRect(int i) { return {12, 72 + i * 28, 296, 28}; }
   static constexpr int battleColumns(int count) { return count > 6 ? 3 : 2; }
-  static Rect battleEnemyRect(int i, int count = 6) {
+  static Rect battleEnemyRect(int i, int count) {
+    if (count == 1)
+      return {51, 106, 218, 42};
     // Up to ten individual enemy slots in the original troop database.
     if (battleColumns(count) == 3)
       return {12 + (i % 3) * 100, 72 + (i / 3) * 28, 96, 28};
     return {12 + (i % 2) * 150, 77 + (i / 2) * 36, 146, 32};
   }
-  static Rect battleListRect(int i) { return {12, 72 + i * 28, 296, 28}; }
+  static Rect battleListRect(int i) { return {12, 74 + i * 32, 296, 32}; }
 
   static VisibleWorldRect computeSeenBounds(U mapW, U mapH, U playerX,
                                             U playerY);
-  static bool bottomTouchToWorldTile(int tx, int ty, U mapW, U mapH, U playerX,
-                                     U playerY, int &outTileX, int &outTileY);
+  static VisibleWorldRect mapBounds(const VM &vm, bool walking = true);
+  static bool bottomTouchToWorldTile(int tx, int ty, const VisibleWorldRect &seen,
+                                     int &outTileX, int &outTileY);
 };
 
 struct ChoiceView {
@@ -153,6 +175,14 @@ struct PartyMemberView {
   int hp = 0, maxHp = 1;
   int sp = 0, maxSp = 1;
   std::vector<std::string> stateNames;
+  // Filled only for built-in bilingual names, never split a player-entered name.
+  std::string shortName;
+  template<class Font>
+  std::string displayName(const Font &font, uint8_t family, uint8_t px, int width) const {
+    if (shortName.empty() || font.measureWidth(family, px, name) <= width)
+      return font.fitLine(family, px, name, width);
+    return font.fitLine(family, px, shortName, width);
+  }
 };
 
 struct MenuEntryView {
@@ -178,6 +208,14 @@ struct BattleEnemyView {
 };
 
 struct EventSpriteView {
+  enum class Marker { None, Dot, Alert };
+  Marker marker = Marker::None;
+  int markerX = 0, markerY = 0;
+  bool cycle = false;
+  uint8_t frame(U tick) const {
+    static constexpr uint8_t frames[] = {1, 2, 1, 0};
+    return cycle ? frames[(tick / 12) % 4] : pattern;
+  }
   int offsetX = 0, offsetY = 0, opacity = 255;
   U id = 0;
   int x = 0, y = 0;
@@ -187,6 +225,13 @@ struct EventSpriteView {
   bool translucent = false;
   int32_t charIndex = 0;
   std::string charName;
+
+  // RM2k uses the upper chipset when no character sheet is selected.
+  // Slot zero is the transparent tile, not an investigation target.
+  uint16_t tileId() const {
+    return charName.empty() && charIndex > 0 && charIndex < 144
+               ? uint16_t(10000 + charIndex) : 0;
+  }
 };
 
 struct PictureView {
@@ -302,6 +347,7 @@ struct ArchiveEntryView {
 };
 
 struct MenuView {
+  int scrollAnchor = -1;
   bool open = false;
   TabCategory category = TabCategory::MainMenu;
   int tabIndex = 0;
@@ -409,6 +455,7 @@ struct SceneView {
   std::string bgmName;
   // One-shot script edges. Negative means no stop, zero means stop now.
   int bgmFadeOutMs = -1;
+  bool bgmRemember = false, bgmRecall = false, bgmBattleLayer = false;
   bool bgmPlayEvent = false;
   int bgmVolume = 100, bgmTempo = 100, bgmBalance = 50, bgmFadeMs = 0;
   std::vector<SeCue> seCues;
@@ -425,6 +472,7 @@ struct SceneView {
   std::vector<ColoredSpan> messageSpans;
   std::vector<ColoredSpan> messageJaSpans;
   std::vector<ColoredSpan> messageZhSpans;
+  int dialoguePage = 0;
   bool messageFullyRevealed = false;
   bool messageWaitingKey = false;
   bool showGoldWindow = false;
@@ -454,6 +502,8 @@ struct SceneView {
 std::string resolveMapDisplayName(const VM &vm, const BilingualStore &store,
                                   U mapId, Language lang);
 
+void sceneMusic(SceneView &,const VM &,SceneMode,bool);
+Effect resultMusic(const VM &vm, bool gameOver);
 SceneView buildSceneView(const VM &vm, const BilingualStore &store,
                          const UserPreferences &prefs,
                          const StereoOffsets &stereo, SceneMode mode,

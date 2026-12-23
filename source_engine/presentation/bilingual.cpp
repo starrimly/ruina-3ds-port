@@ -67,8 +67,12 @@ size_t matchControlTokenLen(const std::string &s, size_t i) {
       return 2;
     }
     // Single-char escape: \. \| \! \^ \> \< \$ \_ \\ etc. (exclude newline)
-    if (next != '\n')
-      return 2;
+    if (next != '\n') {
+      size_t end = i + 2;
+      while (end < n && (static_cast<unsigned char>(s[end]) & 0xc0) == 0x80)
+        ++end;
+      return end - i;
+    }
   }
 
   return 0;
@@ -81,9 +85,16 @@ BilingualStore::BilingualStore(Bytes stringsBin, Bytes identity) {
 }
 
 void BilingualStore::load(Bytes stringsBin, Bytes identity) {
+  loadOwned(std::string(stringsBin),identity);
+}
+
+void BilingualStore::loadOwned(std::string data, Bytes identity) {
+  auto stable = std::make_shared<const std::string>(std::move(data));
+  const Bytes stringsBin(*stable);
   entries_.clear();
   byId_.clear();
   byJa_.clear();
+  backing_ = std::move(stable);
   Archive ar(stringsBin, "RUINSTR", identity);
   const U count = word(stringsBin, 16); // length validated by Archive
   entries_.reserve(count);
@@ -99,8 +110,8 @@ void BilingualStore::load(Bytes stringsBin, Bytes identity) {
     BilingualEntry entry;
     entry.recordId = id;
     entry.status = static_cast<TranslationStatus>(st);
-    entry.ja.assign(rec.substr(9, jaLen));
-    entry.zh.assign(rec.substr(9 + jaLen, zhLen));
+    entry.ja = rec.substr(9, jaLen);
+    entry.zh = rec.substr(9 + jaLen, zhLen);
     size_t idx = entries_.size();
     entries_.push_back(std::move(entry));
     byId_[id] = idx;
@@ -191,7 +202,7 @@ bool BilingualStore::lookup(const std::string &rawJa, std::string &outZh,
       if (outStatus)
         *outStatus = e->status;
       if (!e->zh.empty())
-        outZh = restoreControls(e->zh, controls);
+        outZh = restoreControls(std::string(e->zh), controls);
       return true;
     }
   }
@@ -235,6 +246,8 @@ std::string BilingualStore::resolveLabel(const std::string &ja, Language lang) c
 
 std::string BilingualStore::resolveText(const std::string &ja, Language lang,
                                         TranslationStatus *outStatus) const {
+  if (lang == Language::Ja && !outStatus)
+    return ja;
   std::string zh;
   bool found = lookup(ja, zh, outStatus);
   if (!found)
