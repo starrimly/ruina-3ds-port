@@ -9,11 +9,11 @@
 </p>
 
 <p align="center">
-  <img alt="平台：全系 6 机种 3DS/2DS" src="https://img.shields.io/badge/Platform-全系%206%20机种%203DS%2F2DS-923F35?style=flat-square">
-  <img alt="引擎：自研 C++17 与 libctru" src="https://img.shields.io/badge/Engine-自研%20C%2B%2B17%20%26%20libctru-415D62?style=flat-square">
-  <img alt="文本：日/简中/双语对照" src="https://img.shields.io/badge/Text-日%2F简中%2F双语对照-896439?style=flat-square">
-  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0"><img alt="版本：v2.0" src="https://img.shields.io/badge/Release-v2.0-C9A765?style=flat-square"></a>
-  <a href="LICENSE"><img alt="许可证：MIT，仅限代码" src="https://img.shields.io/badge/License-MIT%20%28仅限代码%29-4B6449?style=flat-square"></a>
+  <code>全系 6 机种 3DS/2DS</code> ·
+  <code>自研 C++17 &amp; libctru</code> ·
+  <code>日 / 简中 / 双语对照</code> ·
+  <a href="https://github.com/starrimly/ruina-3ds-port/releases/tag/v2.0"><code>v2.0</code></a> ·
+  <a href="LICENSE"><code>MIT（仅限代码）</code></a>
 </p>
 
 <p align="center">
