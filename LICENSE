@@ -23,6 +23,13 @@ SOFTWARE.
 
 ---
 
-This license applies to original engine and tool code for ruina-3ds-port.
-It grants no rights to the original Ruina game or its assets, third-party
-libraries, translations or redistribution of the game packages. See THIRD_PARTY.md.
+Third-Party Copyright Exclusion & Takedown Policy
+
+This license applies only to the original engine and build tool source code
+authored for ruina-3ds-port in this repository. It does not apply to, and
+grants no rights in, the original game "Ruina 廃都の物語" by 枯草章吉, its
+story, script, characters, illustrations, music, RPG Maker 2000 RTP assets,
+third-party libraries, fonts, SoundFonts, or redistribution of packaged game
+data. This project is strictly non-commercial and unaffiliated with the
+original author or Nintendo. Rights holders may request immediate removal or
+attribution correction as described in THIRD_PARTY.md.

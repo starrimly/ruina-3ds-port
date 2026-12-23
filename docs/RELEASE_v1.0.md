@@ -4,7 +4,7 @@
 
 从霍尔姆出发，第一次走进洞窟时，试试按 Y 展开地图，再按 X 拿起笔。给暂时打不开的门画个圈。等你找到钥匙回来，那个圈还在。
 
-这是《Ruina 廃都の物語》日版 1.21 的非官方 3DS / 2DS 原生移植。v1.0 对应 R30 构建。游戏内提供简体中文、日文及日中对照。
+这是《Ruina 廃都の物語》日版 1.21 的非官方 3DS / 2DS 原生移植。游戏内提供简体中文、日文及日中对照。
 
 ## 安装与升级
 
@@ -47,4 +47,4 @@ All 23 tests passed on a fresh source build, including four fixed-seed routes wi
 53fee2d9716af46aeaf334155c42a9097cb5da9525b5ad351a0715bbf9892301
 ```
 
-感谢枯草章吉、原作素材作者、中文玩家社区、Gemini Neon 和 **6.3 Astra**。自研代码采用 MIT 许可，游戏及素材权利归原作者和相关权利人所有。[署名与下架联系 / Credits and rights requests](https://github.com/starrimly/ruina-3ds-port/blob/main/THIRD_PARTY.md)
+感谢枯草章吉、原作素材作者、中文玩家社区、Gemini Neon 和 **6.3 Astra**。本项目为非商业同人移植，自研代码采用 MIT 许可，游戏及素材权利归原作者和相关权利人所有，如有侵权或需更正署名请联系优先下架（侵删）。[署名、版权与侵删联系 / Credits & takedown requests](https://github.com/starrimly/ruina-3ds-port/blob/main/THIRD_PARTY.md)

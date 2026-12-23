@@ -1050,7 +1050,7 @@ int main() try {
     {
       const auto &cv = app.lastView();
       check(cv.choices.size() == 4, "exactly 4 origin choices (no blank 5th cancel box)");
-      // In Zh mode, real full DSH translations MUST be present (no fallback to JA 賢者の弟子!)
+      // In Zh mode, real full Simplified Chinese translations MUST be present (no fallback to JA 賢者の弟子!)
       check(cv.choices[0].label != cv.choices[0].labelJa && !cv.choices[0].labelZh.empty(),
             "origin choice #0 renders real Chinese translation in Zh mode");
       for (const auto &ch : cv.choices) {
